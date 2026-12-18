@@ -1,0 +1,226 @@
+@import "tailwindcss";
+
+/*
+  Xcape theme — drawn from the astronaut-on-the-moon image:
+  deep space, lunar-grey panels, bottle-green brand/"safe", visor-gold
+  warnings, Earth-blue info. The suit is the metaphor: at ease in a hostile
+  place because you're sealed in protection.
+*/
+@theme {
+  --color-void: #05070e;
+  --color-panel: #0d1019;
+  --color-raised: #141926;
+  --color-edge: #222a3a;
+  --color-edge-strong: #313b4f;
+
+  --color-suit: #eef1f6;
+  --color-moon: #9aa3b2;
+  --color-faint: #69748a;
+
+  /* bottle / cooler green — brand + "cleared to send / safe" */
+  --color-brand: #27c05f;
+  --color-brand-dim: #0f2a1b;
+  --color-brand-edge: #1c6b3c;
+
+  /* visor gold — "needs approval" (fail-closed warnings) */
+  --color-visor: #e6ab3d;
+  --color-visor-dim: #2a2112;
+  --color-visor-edge: #6b541f;
+
+  /* Earth blue — informational */
+  --color-earth: #3f93c4;
+  --color-earth-dim: #10222e;
+
+  /* muted red — blocked */
+  --color-danger: #e2564f;
+  --color-danger-dim: #2b1414;
+
+  --font-sans: "Inter", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", monospace;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background-color: var(--color-void);
+  color: var(--color-suit);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+/* a faint starfield/vignette so the void reads as space, not just dark grey */
+#root {
+  background:
+    radial-gradient(1200px 600px at 78% -10%, rgba(63, 147, 196, 0.1), transparent 60%),
+    radial-gradient(900px 500px at 12% 110%, rgba(39, 192, 95, 0.07), transparent 55%);
+}
+
+::selection {
+  background: rgba(39, 192, 95, 0.28);
+}
+
+/* thin, unobtrusive scrollbars that match the panels */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-edge-strong) transparent;
+}
+
+/* ---- rendered Markdown preview ---- */
+.md-preview {
+  color: var(--color-suit);
+  font-size: 15px;
+  line-height: 1.7;
+}
+.md-preview > *:first-child {
+  margin-top: 0;
+}
+.md-preview h1,
+.md-preview h2,
+.md-preview h3 {
+  color: var(--color-suit);
+  font-weight: 650;
+  line-height: 1.25;
+  margin: 1.4em 0 0.5em;
+}
+.md-preview h1 {
+  font-size: 1.6em;
+  border-bottom: 1px solid var(--color-edge);
+  padding-bottom: 0.3em;
+}
+.md-preview h2 {
+  font-size: 1.3em;
+}
+.md-preview h3 {
+  font-size: 1.1em;
+}
+.md-preview p {
+  margin: 0.7em 0;
+}
+.md-preview a {
+  color: var(--color-earth);
+  text-decoration: underline;
+}
+.md-preview ul,
+.md-preview ol {
+  margin: 0.6em 0;
+  padding-left: 1.4em;
+}
+.md-preview li {
+  margin: 0.25em 0;
+}
+.md-preview li input[type="checkbox"] {
+  margin-right: 0.5em;
+  accent-color: var(--color-brand);
+}
+.md-preview blockquote {
+  margin: 0.9em 0;
+  padding: 0.1em 1em;
+  border-left: 3px solid var(--color-brand-edge);
+  color: var(--color-moon);
+}
+.md-preview hr {
+  border: none;
+  border-top: 1px solid var(--color-edge);
+  margin: 1.4em 0;
+}
+.md-preview table {
+  border-collapse: collapse;
+  margin: 0.9em 0;
+  width: 100%;
+  font-size: 0.92em;
+}
+.md-preview th,
+.md-preview td {
+  border: 1px solid var(--color-edge);
+  padding: 0.4em 0.7em;
+  text-align: left;
+}
+.md-preview th {
+  background: var(--color-raised);
+  color: var(--color-moon);
+}
+.md-inline {
+  font-family: var(--font-mono);
+  font-size: 0.88em;
+  background: var(--color-raised);
+  border: 1px solid var(--color-edge);
+  border-radius: 4px;
+  padding: 0.05em 0.35em;
+  color: var(--color-brand);
+}
+.md-code {
+  font-family: var(--font-mono);
+  font-size: 0.86em;
+  background: var(--color-void);
+  border: 1px solid var(--color-edge);
+  border-radius: 8px;
+  padding: 0.8em 1em;
+  overflow-x: auto;
+  margin: 0.9em 0;
+  line-height: 1.5;
+}
+.md-code code {
+  color: var(--color-suit);
+}
+
+/* ---------- print / PDF export ----------
+   The print root is rendered off-screen (so diagrams can lay out), and is the
+   ONLY thing that prints: light page, dark text, no app chrome. */
+#print-root {
+  position: fixed;
+  left: -10000px;
+  top: 0;
+  width: 760px;
+}
+@media print {
+  @page {
+    margin: 18mm;
+  }
+  html,
+  body {
+    background: #fff !important;
+  }
+  /* #print-root is portalled straight under <body>; hide every sibling. */
+  body > *:not(#print-root) {
+    display: none !important;
+  }
+  #print-root {
+    position: static;
+    width: auto;
+  }
+  #print-root .md-preview,
+  #print-root .md-preview * {
+    color: #111 !important;
+    background: transparent !important;
+    border-color: #ccc !important;
+  }
+  #print-root .md-preview a {
+    color: #1a4fa0 !important;
+  }
+  #print-root .md-code {
+    background: #f6f6f6 !important;
+    white-space: pre-wrap;
+  }
+  #print-root .md-preview h1,
+  #print-root .md-preview h2,
+  #print-root .md-preview h3 {
+    break-after: avoid;
+  }
+  #print-root [data-mermaid],
+  #print-root table,
+  #print-root pre {
+    break-inside: avoid;
+  }
+  .print-footer {
+    margin-top: 2em;
+    padding-top: 0.6em;
+    border-top: 1px solid #ccc;
+    font-size: 10px;
+    color: #666 !important;
+  }
+}

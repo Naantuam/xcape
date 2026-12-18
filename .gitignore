@@ -1,0 +1,24 @@
+# Dependencies and build output
+node_modules/
+dist/
+dist-ssr/
+target/
+*.log
+
+# Secrets — never commit
+.env
+.env.*
+*.pem
+*.key
+*.ovpn
+
+# Editor / OS
+.DS_Store
+.idea/
+*.local
+
+# Private drafts — kept on disk, not published
+grant-application-16vc.md
+
+# Documentation — kept on disk, not published
+*.md

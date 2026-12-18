@@ -1,0 +1,6 @@
+# Tauri 2.13 + its GTK/WebKit dependency tree (tao, wry, gtk, cairo, glib, …)
+# require rustc >= 1.92. This pins the Xcape desktop build to the stable channel
+# WITHOUT changing the machine's global default toolchain (which is pinned to
+# 1.91 for other work). rustup auto-selects/installs this when building here.
+[toolchain]
+channel = "stable"

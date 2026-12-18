@@ -1,0 +1,12 @@
+// Public API for the Xcape redaction engine.
+export { Engine } from './engine.ts'
+export type { Detection, Warning, RedactResult, PrepareResult, RedactOpts, Tag } from './engine.ts'
+export { RedactionMap } from './map.ts'
+export type { MapEntry } from './map.ts'
+export { defaultSettings, DATA_CLASSES } from './settings.ts'
+export type { Settings, Mode } from './settings.ts'
+export { encryptJSON, decryptJSON, encryptJSONWithKey, decryptJSONWithKey } from './vault.ts'
+export { DETECTORS, isPlaceholder, residualScan } from './patterns.ts'
+export type { Detector } from './patterns.ts'
+export { inspectReply, unsafeUrlRanges, inUnsafeUrl } from './replyguard.ts'
+export type { ReplyCheck, ReplyIssue, ReplyIssueKind } from './replyguard.ts'

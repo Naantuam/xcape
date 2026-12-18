@@ -1,0 +1,994 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
+import { Panel, PanelGroup, PanelResizeHandle, type ImperativePanelHandle } from 'react-resizable-panels'
+import { invoke } from '@tauri-apps/api/core'
+import { Engine, defaultSettings } from '@engine'
+import type { Settings, Mode, PrepareResult } from '@engine'
+import { OfflineEchoAdapter, OpenRouterAdapter } from './lib/model.ts'
+import type { ModelAdapter } from './lib/model.ts'
+import { loadAiConfig, saveAiConfig, DEFAULT_MODEL, MODEL_CHOICES } from './lib/aiConfig.ts'
+import { AiSettings } from './components/AiSettings.tsx'
+import { store } from './lib/store.ts'
+import {
+  vaultStatus,
+  createVault,
+  unlockWithDevice,
+  unlockWithPassphrase,
+  saveMap,
+  loadMap,
+  saveConversations,
+  loadConversations,
+  savePrefs,
+  loadPrefs,
+  saveCommitments,
+  loadCommitments,
+} from './lib/vaultKeys.ts'
+import {
+  projectOf,
+  openFor,
+  isOverdue,
+  placeholdersIn,
+  accountabilityPrompt,
+  parseReply,
+  applyUpdate,
+  moveCommitments,
+  dropCommitments,
+} from './lib/accountability.ts'
+import type { Commitment } from './lib/accountability.ts'
+import { today } from './lib/accountability.ts'
+import { labelPlaceholders, countHidden, exportPath, exportFooter } from './lib/exportDoc.ts'
+import { ExportDialog } from './components/ExportDialog.tsx'
+import type { ExportFormat } from './components/ExportDialog.tsx'
+import { Sidebar } from './components/notes/Sidebar.tsx'
+import { NoteEditor } from './components/notes/NoteEditor.tsx'
+import { Preview } from './components/notes/Preview.tsx'
+import { ConversationPane } from './components/notes/ConversationPane.tsx'
+import type { ChatMessage, CheckInItem } from './components/notes/ConversationPane.tsx'
+import { SettingsPanel } from './components/SettingsPanel.tsx'
+import { TagManager } from './components/TagManager.tsx'
+import type { UserTag } from './components/TagManager.tsx'
+import { PreviewDialog } from './components/PreviewDialog.tsx'
+
+const MODES: { id: Mode; label: string; hint: string }[] = [
+  { id: 'general', label: 'Standard', hint: 'Sensible defaults for everyday drafting' },
+  { id: 'ultra', label: 'Ultra privacy', hint: 'Redact everything — for sensitive / pentest work' },
+]
+
+const TAG_TYPES = ['TERM', 'CLIENT', 'PERSON', 'PROJECT']
+
+type Dialog =
+  | { kind: 'new-file'; base: string } // base = parent folder ('' = root)
+  | { kind: 'new-folder'; base: string }
+  | { kind: 'rename'; path: string; isFolder: boolean }
+
+const joinPath = (base: string, name: string) => (base ? `${base}/${name}` : name)
+const parentOf = (p: string) => {
+  const i = p.lastIndexOf('/')
+  return i === -1 ? '' : p.slice(0, i)
+}
+const baseName = (p: string) => p.split('/').pop() ?? p
+const stripMd = (n: string) => n.replace(/\.md$/, '')
+
+// Validate a user-entered name/path. "/" is allowed (it nests), but reject empty
+// segments, "." / "..", leading-dot (hidden, would vanish from the tree and could
+// collide with .xcape), and control chars / backslashes.
+function invalidName(raw: string): string | null {
+  for (const seg of raw.split('/')) {
+    if (seg === '') return 'Remove empty path parts — no leading, trailing, or doubled “/”.'
+    if (seg === '.' || seg === '..') return '“.” and “..” are not allowed in names.'
+    if (seg.startsWith('.')) return 'Names can’t start with “.” — those are hidden.'
+    // Backslash, control chars, and the characters Windows forbids in file
+    // names — rejected everywhere so a vault stays portable across OSes.
+    // eslint-disable-next-line no-control-regex
+    if (/[\\:*?"<>|\u0000-\u001f]/.test(seg)) return 'Names can’t contain \\ : * ? " < > | or control characters.'
+  }
+  return null
+}
+
+// Conversations are keyed by note path, so they must follow renames and be
+// dropped on delete — otherwise a renamed note "loses" its thread and deleted
+// notes leave orphaned (encrypted) threads behind.
+type Threads = Record<string, ChatMessage[]>
+const underPath = (k: string, path: string, isFolder: boolean) => k === path || (isFolder && k.startsWith(path + '/'))
+function moveThreads(m: Threads, from: string, to: string, isFolder: boolean): Threads {
+  const out: Threads = {}
+  for (const [k, v] of Object.entries(m)) out[underPath(k, from, isFolder) ? to + k.slice(from.length) : k] = v
+  return out
+}
+function dropThreads(m: Threads, path: string, isFolder: boolean): Threads {
+  const out: Threads = {}
+  for (const [k, v] of Object.entries(m)) if (!underPath(k, path, isFolder)) out[k] = v
+  return out
+}
+
+// Stateless offline stand-in — one shared instance (no per-render ref read).
+const ECHO = new OfflineEchoAdapter()
+
+// The passphrase is the recovery factor and (once sync exists) the only thing
+// guarding the server-side ciphertext against an offline guess. Require length.
+const MIN_PASSPHRASE = 10
+
+export default function App() {
+  // --- notes ---
+  const [paths, setPaths] = useState<string[]>([])
+  const [folders, setFolders] = useState<string[]>([])
+  const [activePath, setActivePath] = useState<string | null>(null)
+  const [content, setContent] = useState('')
+  const [dialog, setDialog] = useState<Dialog | null>(null)
+  const [dialogValue, setDialogValue] = useState('')
+  const saveTimer = useRef<number | null>(null)
+
+  // --- redaction ---
+  const [settings, setSettings] = useState<Settings>(() => defaultSettings('general'))
+  const [tags, setTags] = useState<UserTag[]>([])
+  const [preview, setPreview] = useState<PrepareResult | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [showPrivacy, setShowPrivacy] = useState(false)
+  const [selection, setSelection] = useState('')
+  const [flash, setFlash] = useState('')
+
+  // --- AI conversation (right pane) ---
+  const [messages, setMessages] = useState<Record<string, ChatMessage[]>>({}) // keyed by note path
+  const [draft, setDraft] = useState('')
+  const [pendingDraft, setPendingDraft] = useState('') // what the current preview-gate is about to send
+  const [centerView, setCenterView] = useState<'edit' | 'read'>('edit')
+
+  // --- accountability memory (redacted commitments, encrypted at rest) ---
+  const [commitments, setCommitments] = useState<Commitment[]>([])
+
+  // --- export (Demo polish) ---
+  const [exportPrep, setExportPrep] = useState<{ safe: PrepareResult; hidden: number } | null>(null)
+  const [printJob, setPrintJob] = useState<{ text: string; footer: string; title: string } | null>(null)
+
+  // --- vault keys (encrypted-at-rest map) ---
+  const [masterKey, setMasterKey] = useState<string | null>(null)
+  const [vaultGate, setVaultGate] = useState<'none' | 'setup' | 'unlock' | 'corrupt'>('none')
+  const [gatePass, setGatePass] = useState('')
+  const [gateError, setGateError] = useState('')
+  const [gateBusy, setGateBusy] = useState(false)
+
+  // --- model (BYOK) ---
+  const [aiConfig, setAiConfig] = useState(loadAiConfig)
+  const [provider, setProvider] = useState<'echo' | 'openrouter'>(() => (loadAiConfig().apiKey.trim() ? 'openrouter' : 'echo'))
+  useEffect(() => saveAiConfig(aiConfig), [aiConfig])
+  const hasKey = aiConfig.apiKey.trim().length > 0
+  const adapter = useMemo<ModelAdapter>(() => {
+    if (provider === 'openrouter' && hasKey) {
+      return new OpenRouterAdapter(aiConfig.apiKey.trim(), aiConfig.model.trim() || DEFAULT_MODEL)
+    }
+    return ECHO
+  }, [provider, hasKey, aiConfig.apiKey, aiConfig.model])
+  // Picker entries: offline echo, then each curated model (plus the saved model
+  // if it's a custom id). Picking a model switches to OpenRouter and remembers it.
+  const currentModel = aiConfig.model.trim() || DEFAULT_MODEL
+  const providers = [
+    { id: 'echo', label: 'Offline echo' },
+    ...(hasKey
+      ? [
+          ...MODEL_CHOICES.map((m) => ({ id: `or:${m.id}`, label: `${m.name} — ${m.note}` })),
+          ...(MODEL_CHOICES.some((m) => m.id === currentModel) ? [] : [{ id: `or:${currentModel}`, label: `${currentModel} (custom)` }]),
+        ]
+      : []),
+  ]
+  const activeProvider = provider === 'openrouter' && hasKey ? `or:${currentModel}` : 'echo'
+  const pickProvider = (id: string) => {
+    if (id === 'echo') return setProvider('echo')
+    setAiConfig((c) => ({ ...c, model: id.slice(3) }))
+    setProvider('openrouter')
+  }
+
+  // Resizable/collapsible side panes.
+  const sidebarPanel = useRef<ImperativePanelHandle>(null)
+  const convoPanel = useRef<ImperativePanelHandle>(null)
+  const [sidebarOpen, setSidebarOpen] = useState(true)
+  const [convoOpen, setConvoOpen] = useState(true)
+  function toggleSidebar() {
+    const p = sidebarPanel.current
+    if (!p) return
+    if (p.isCollapsed()) p.expand()
+    else p.collapse()
+  }
+  function toggleConvo() {
+    const p = convoPanel.current
+    if (!p) return
+    if (p.isCollapsed()) p.expand()
+    else p.collapse()
+  }
+
+  // One mutable engine for the session (its map keeps placeholders stable across
+  // sends). Lazy-init via a helper so it's never constructed or read during render.
+  // Held in state (created once) so render-time reads — e.g. rehydrating the
+  // check-in card — are allowed; the instance itself is mutated, never replaced.
+  const [engineInstance] = useState(() => new Engine(settings))
+  function getEngine(): Engine {
+    return engineInstance
+  }
+
+  // Dismiss the native Tauri splash once mounted (no-op in the web dev build).
+  useEffect(() => {
+    if (!('__TAURI_INTERNALS__' in window)) return
+    const t = setTimeout(() => invoke('close_splashscreen').catch(() => {}), 400)
+    return () => clearTimeout(t)
+  }, [])
+
+  // Load the note list on first mount.
+  useEffect(() => {
+    void (async () => {
+      const list = await refresh()
+      if (list.length) {
+        setActivePath(list[0])
+        setContent(await store.read(list[0]))
+      }
+    })()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  // Unlock the encrypted redaction map on first mount: open silently on a known
+  // device, else prompt (setup on first run, passphrase on a new device).
+  useEffect(() => {
+    void (async () => {
+      const status = await vaultStatus()
+      if (status === 'device-ready') {
+        const mk = await unlockWithDevice()
+        if (mk) {
+          await applyMasterKey(mk)
+          return
+        }
+        setVaultGate('unlock') // device wrap stale → fall back to passphrase
+      } else if (status === 'absent') {
+        setVaultGate('setup')
+      } else if (status === 'corrupt') {
+        setVaultGate('corrupt') // never offer setup over damaged keys — that would destroy the vault
+      } else {
+        setVaultGate('unlock')
+      }
+    })()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  // Adopt a master key: load the stored map + conversations (if any), then set
+  // the key last so the persist effect sees the loaded threads, not empty state.
+  async function applyMasterKey(mk: string) {
+    const mapJSON = await loadMap(mk)
+    if (mapJSON) getEngine().importMap(mapJSON)
+    const convJSON = await loadConversations(mk)
+    if (convJSON) {
+      try {
+        setMessages(JSON.parse(convJSON) as Record<string, ChatMessage[]>)
+      } catch {
+        /* ignore corrupt conversation blob */
+      }
+    }
+    const commitJSON = await loadCommitments(mk)
+    if (commitJSON) {
+      try {
+        const list = JSON.parse(commitJSON) as Commitment[]
+        if (Array.isArray(list)) setCommitments(list)
+      } catch {
+        /* ignore corrupt memory blob */
+      }
+    }
+    const prefsJSON = await loadPrefs(mk)
+    if (prefsJSON) {
+      try {
+        const p = JSON.parse(prefsJSON) as { tags?: UserTag[]; settings?: Settings }
+        if (Array.isArray(p.tags)) setTags(p.tags)
+        if (p.settings) setSettings(p.settings)
+      } catch {
+        /* ignore corrupt prefs blob */
+      }
+    }
+    setMasterKey(mk)
+  }
+
+  // Persist the (possibly newly-interned) map, encrypted. No-op until unlocked.
+  function persistMap() {
+    if (!masterKey) return
+    void saveMap(getEngine().exportMap(), masterKey)
+  }
+
+  // Persist conversations (encrypted) whenever they change, debounced.
+  useEffect(() => {
+    if (!masterKey) return
+    const t = window.setTimeout(() => void saveConversations(JSON.stringify(messages), masterKey), 500)
+    return () => clearTimeout(t)
+  }, [messages, masterKey])
+
+  // Persist the accountability memory (encrypted) whenever it changes, debounced.
+  useEffect(() => {
+    if (!masterKey) return
+    const t = window.setTimeout(() => void saveCommitments(JSON.stringify(commitments), masterKey), 500)
+    return () => clearTimeout(t)
+  }, [commitments, masterKey])
+
+  // Check-in card for the open note's project: open commitments, rehydrated for
+  // display only (the stored + sent form stays redacted). Built locally — no network.
+  // masterKey is a dep because unlocking imports the map the rehydration needs.
+  const checkIn = useMemo<CheckInItem[]>(
+    () =>
+      activePath && masterKey
+        ? openFor(commitments, projectOf(activePath)).map((c) => ({
+            id: c.id,
+            text: engineInstance.rehydrateReply(c.text, placeholdersIn(c.text)),
+            due: c.due,
+            overdue: isOverdue(c),
+            since: c.createdAt.slice(0, 10),
+          }))
+        : [],
+    [commitments, activePath, masterKey, engineInstance],
+  )
+
+  function markCommitment(id: string, status: 'done' | 'dropped') {
+    const now = new Date().toISOString()
+    setCommitments((all) => all.map((c) => (c.id === id ? { ...c, status, updatedAt: now } : c)))
+    showFlash(status === 'done' ? 'Marked done' : 'Dropped')
+  }
+
+  function notYet(item: CheckInItem) {
+    setDraft(`About "${item.text}" — not done yet. `)
+  }
+
+  // Persist privacy tags + redaction settings (encrypted — tags hold secret values).
+  // Without this, a restart silently drops tags and resets Ultra → Standard.
+  useEffect(() => {
+    if (!masterKey) return
+    const t = window.setTimeout(() => void savePrefs(JSON.stringify({ tags, settings }), masterKey), 500)
+    return () => clearTimeout(t)
+  }, [tags, settings, masterKey])
+
+  async function submitGate() {
+    if (!gatePass.trim()) return
+    // Count only meaningful characters — "a" + nine spaces must not pass.
+    if (vaultGate === 'setup' && gatePass.trim().length < MIN_PASSPHRASE) {
+      setGateError(`Use at least ${MIN_PASSPHRASE} characters — this is your only recovery key and can be attacked offline.`)
+      return
+    }
+    setGateBusy(true)
+    setGateError('')
+    try {
+      const mk = vaultGate === 'setup' ? await createVault(gatePass) : await unlockWithPassphrase(gatePass)
+      await applyMasterKey(mk)
+      setVaultGate('none')
+      setGatePass('')
+    } catch {
+      setGateError(vaultGate === 'unlock' ? 'Wrong passphrase — try again.' : 'Could not create the vault.')
+    } finally {
+      setGateBusy(false)
+    }
+  }
+
+  async function refresh(): Promise<string[]> {
+    const [p, f] = await Promise.all([store.list(), store.folders()])
+    setPaths(p)
+    setFolders(f)
+    return p
+  }
+
+  function scheduleSave(path: string, value: string) {
+    if (saveTimer.current) clearTimeout(saveTimer.current)
+    saveTimer.current = window.setTimeout(() => void store.write(path, value), 500)
+  }
+
+  async function flush() {
+    if (saveTimer.current) {
+      clearTimeout(saveTimer.current)
+      saveTimer.current = null
+    }
+    if (activePath) await store.write(activePath, content)
+  }
+
+  async function selectNote(path: string) {
+    if (path === activePath) return
+    await flush()
+    setActivePath(path)
+    setContent(await store.read(path))
+  }
+
+  function onEdit(v: string) {
+    setContent(v)
+    if (activePath) scheduleSave(activePath, v)
+  }
+
+  async function openNote(path: string) {
+    setActivePath(path)
+    setContent(await store.read(path))
+  }
+
+  // Open the new-file / new-folder / rename dialog prefilled appropriately.
+  function startDialog(d: Dialog) {
+    setDialog(d)
+    setDialogValue(d.kind === 'rename' ? (d.isFolder ? baseName(d.path) : stripMd(baseName(d.path))) : '')
+  }
+
+  async function submitDialog() {
+    if (!dialog) return
+    const raw = dialogValue.trim()
+    if (!raw) return
+    const bad = invalidName(raw)
+    if (bad) {
+      alert(bad)
+      return
+    }
+    try {
+      if (dialog.kind === 'new-file') {
+        const rel = joinPath(dialog.base, raw.endsWith('.md') ? raw : `${raw}.md`)
+        await store.create(rel, `# ${stripMd(baseName(rel))}\n\n`)
+        await flush()
+        await refresh()
+        await openNote(rel)
+      } else if (dialog.kind === 'new-folder') {
+        await store.mkdir(joinPath(dialog.base, raw))
+        await refresh()
+      } else {
+        // rename, within the same parent folder
+        const to = joinPath(parentOf(dialog.path), dialog.isFolder ? raw : raw.endsWith('.md') ? raw : `${raw}.md`)
+        if (to === dialog.path) {
+          setDialog(null)
+          return
+        }
+        const from = dialog.path
+        if (dialog.isFolder) {
+          await store.renameFolder(from, to)
+          setMessages((m) => moveThreads(m, from, to, true))
+          setCommitments((c) => moveCommitments(c, from, to, true))
+          if (activePath && (activePath === dialog.path || activePath.startsWith(dialog.path + '/'))) {
+            setActivePath(to + activePath.slice(dialog.path.length))
+          }
+        } else {
+          if (activePath === dialog.path) await flush()
+          await store.rename(from, to)
+          setMessages((m) => moveThreads(m, from, to, false))
+          setCommitments((c) => moveCommitments(c, from, to, false))
+          if (activePath === from) setActivePath(to)
+        }
+        await refresh()
+      }
+    } catch (e) {
+      alert(e instanceof Error ? e.message : String(e))
+      return
+    }
+    setDialog(null)
+    setDialogValue('')
+  }
+
+  async function duplicateNote(path: string) {
+    const dir = parentOf(path)
+    const stem = stripMd(baseName(path))
+    // find a free "name copy.md"
+    let n = 1
+    let to = joinPath(dir, `${stem} copy.md`)
+    while (paths.includes(to)) to = joinPath(dir, `${stem} copy ${++n}.md`)
+    await store.copy(path, to)
+    await refresh()
+    showFlash(`Duplicated to “${stripMd(baseName(to))}”`)
+  }
+
+  async function deleteEntry(path: string, isFolder: boolean) {
+    const label = isFolder ? `folder "${path}" and everything in it` : `"${stripMd(baseName(path))}"`
+    if (!confirm(`Delete ${label}? This can't be undone.`)) return
+    const hitActive = activePath === path || (isFolder && activePath?.startsWith(path + '/'))
+    if (hitActive && saveTimer.current) {
+      clearTimeout(saveTimer.current)
+      saveTimer.current = null
+    } else if (activePath) {
+      await flush()
+    }
+    try {
+      if (isFolder) await store.removeFolder(path)
+      else await store.remove(path)
+    } catch (e) {
+      showFlash(`Delete failed: ${e instanceof Error ? e.message : String(e)}`)
+      return
+    }
+    setMessages((m) => dropThreads(m, path, isFolder))
+    setCommitments((c) => dropCommitments(c, path, isFolder))
+    const list = await refresh()
+    if (hitActive) {
+      if (list.length) await openNote(list[0])
+      else {
+        setActivePath(null)
+        setContent('')
+      }
+    }
+  }
+
+  async function copyPath(path: string, relative: boolean) {
+    let text = path
+    if (!relative) {
+      const abs = await store.absolutePath(path)
+      text = abs ?? path
+    }
+    try {
+      await navigator.clipboard.writeText(text)
+      showFlash(`Copied ${relative ? 'relative path' : 'path'}`)
+    } catch {
+      showFlash(text)
+    }
+  }
+
+  // --- tagging ---
+  function showFlash(msg: string) {
+    setFlash(msg)
+    window.setTimeout(() => setFlash(''), 2200)
+  }
+
+  // Add the selected text as a tag, or keep the existing one with the same name
+  // (declared aliases/type are edited in the Privacy panel). Applies on next send.
+  function addTag(value: string, type: string) {
+    const val = value.trim()
+    if (!val) return
+    setTags((prev) =>
+      prev.some((x) => x.value.toLowerCase() === val.toLowerCase())
+        ? prev
+        : [...prev, { value: val, type, aliases: [] }],
+    )
+    setSelection('')
+    showFlash(`Tagged “${val}” as ${type} — redacted on next send`)
+  }
+
+  // --- conversation / redaction flow ---
+  // Sending a chat message: redact the draft, show the preview gate. On approve,
+  // the guarded reply becomes an assistant message (never auto-written to the doc).
+  function review() {
+    if (!activePath || !draft.trim()) return
+    const engine = getEngine()
+    engine.settings = settings
+    setPendingDraft(draft)
+    setPreview(engine.prepareForSend(draft, { userTags: tags }))
+    persistMap() // new placeholders may have been interned
+  }
+
+  async function confirmSend() {
+    if (!preview || preview.blocked || preview.redacted == null || !activePath) return
+    const key = activePath
+    const userText = pendingDraft
+    setBusy(true)
+    // Close the gate immediately; the user message goes into the thread now and
+    // the reply (or an error) lands when the model answers.
+    setPreview(null)
+    setDraft('')
+    setPendingDraft('')
+    const base = Date.now()
+    setMessages((m) => ({ ...m, [key]: [...(m[key] ?? []), { id: base, role: 'user', text: userText }] }))
+    // Accountability context: this project's open commitments (already redacted).
+    // Their placeholders join the allowed set — they are the user's own earlier
+    // values — so the reply can name them; anything else stays foreign.
+    const project = projectOf(key)
+    const open = openFor(commitments, project)
+    const allow = new Set([...preview.placeholders, ...open.flatMap((c) => placeholdersIn(c.text))])
+    try {
+      const reply = await adapter.send(preview.redacted, accountabilityPrompt(open, aiConfig.tone))
+      const parsed = parseReply(reply.text, allow, new Set(open.map((c) => c.id)))
+      const { check, rehydrated } = getEngine().rehydrateReplyGuarded(parsed.body, allow)
+      const { next, summary } = applyUpdate(commitments, parsed, { project, note: key })
+      if (summary.added || summary.done || summary.dropped) setCommitments(next)
+      const asstMsg: ChatMessage = {
+        id: base + 1,
+        role: 'assistant',
+        text: rehydrated,
+        issues: check.issues,
+        memo: { ...summary, ignored: parsed.rejected },
+      }
+      setMessages((m) => ({ ...m, [key]: [...(m[key] ?? []), asstMsg] }))
+    } catch (e) {
+      const detail = e instanceof Error ? e.message : String(e)
+      const errMsg: ChatMessage = { id: base + 1, role: 'assistant', text: `⚠️ Couldn't reach the model.\n\n${detail}` }
+      setMessages((m) => ({ ...m, [key]: [...(m[key] ?? []), errMsg] }))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  // Deliberate: pull an assistant message into the center document (never auto).
+  async function insertIntoNote(text: string) {
+    if (!activePath) return
+    // Cancel any pending autosave — it holds pre-insert text and would overwrite
+    // this write on disk ~500ms later.
+    if (saveTimer.current) {
+      clearTimeout(saveTimer.current)
+      saveTimer.current = null
+    }
+    const next = `${content.replace(/\s*$/, '')}\n\n${text}\n`
+    setContent(next)
+    await store.write(activePath, next)
+    showFlash('Inserted into note')
+  }
+
+  const title = activePath ? activePath.replace(/\.md$/, '').split('/').pop() : null
+
+  // Export: compute the share-safe version with the SAME engine as the AI path,
+  // so the dialog can show what will be hidden (or that it failed closed).
+  function openExport() {
+    if (!activePath) return
+    const engine = getEngine()
+    engine.settings = settings
+    const safe = engine.prepareForSend(content, { userTags: tags })
+    persistMap() // labels must stay stable for later exports / sends
+    setExportPrep({ safe, hidden: countHidden(safe.redacted ?? '') })
+  }
+
+  async function doExport(format: ExportFormat, shareSafe: boolean) {
+    if (!activePath || !exportPrep) return
+    const { safe, hidden } = exportPrep
+    const text = shareSafe && safe.redacted != null ? labelPlaceholders(safe.redacted) : content
+    const date = today()
+    const footer = exportFooter(shareSafe, hidden, date)
+    setExportPrep(null)
+    if (format === 'md') {
+      const path = exportPath(activePath, shareSafe, date)
+      try {
+        await store.write(path, `${text.replace(/\s*$/, '')}\n\n---\n*${footer}*\n`)
+        await refresh()
+        showFlash(`Saved ${path}`)
+      } catch (e) {
+        showFlash(`Export failed: ${e instanceof Error ? e.message : String(e)}`)
+      }
+      return
+    }
+    setPrintJob({ text, footer, title: `${title ?? 'note'}${shareSafe ? ' (share-safe)' : ''}` })
+  }
+
+  // PDF: wait until every diagram in the off-screen print copy has rendered,
+  // then open the system print dialog ("Save as PDF"). The document title
+  // becomes the suggested file name. Cleared on afterprint.
+  useEffect(() => {
+    if (!printJob) return
+    let cancelled = false
+    const prevTitle = document.title
+    const done = () => {
+      document.title = prevTitle
+      setPrintJob(null)
+    }
+    window.addEventListener('afterprint', done, { once: true })
+    const started = Date.now()
+    const tick = () => {
+      if (cancelled) return
+      const pending = document.querySelector('#print-root [data-mermaid="pending"]')
+      if (pending && Date.now() - started < 6000) {
+        window.setTimeout(tick, 120)
+        return
+      }
+      document.title = printJob.title
+      window.print()
+    }
+    const t = window.setTimeout(tick, 150)
+    return () => {
+      cancelled = true
+      clearTimeout(t)
+      window.removeEventListener('afterprint', done)
+      document.title = prevTitle
+    }
+  }, [printJob])
+
+  return (
+    <div className="flex h-screen flex-col overflow-hidden">
+      {/* header */}
+      <header className="flex shrink-0 items-center gap-4 border-b border-edge px-5 py-3">
+        <button
+          onClick={toggleSidebar}
+          title={sidebarOpen ? 'Hide notes' : 'Show notes'}
+          className={`rounded-md border px-2 py-1 text-xs transition ${
+            sidebarOpen ? 'border-edge text-moon hover:text-suit' : 'border-brand-edge bg-brand-dim text-brand'
+          }`}
+        >
+          ☰
+        </button>
+        <span className="text-lg font-semibold tracking-tight text-suit">Xcape</span>
+        <span className="hidden text-xs text-faint sm:inline">the suit you wear to talk to AI</span>
+
+        <div className="ml-auto flex items-center gap-1 rounded-lg border border-edge bg-panel p-1">
+          {MODES.map((m) => {
+            const active = settings.mode === m.id
+            return (
+              <button
+                key={m.id}
+                onClick={() => setSettings((s) => ({ ...s, mode: m.id }))}
+                title={m.hint}
+                className={`rounded-md px-3 py-1 text-xs font-medium transition ${
+                  active
+                    ? m.id === 'ultra'
+                      ? 'bg-visor-dim text-visor ring-1 ring-visor-edge'
+                      : 'bg-brand-dim text-brand ring-1 ring-brand-edge'
+                    : 'text-faint hover:text-moon'
+                }`}
+              >
+                {m.label}
+              </button>
+            )
+          })}
+        </div>
+
+        <span
+          className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs ${
+            adapter.offline ? 'border-brand-edge bg-brand-dim text-brand' : 'border-visor-edge bg-visor-dim text-visor'
+          }`}
+          title={adapter.note}
+        >
+          <span className={`h-1.5 w-1.5 rounded-full ${adapter.offline ? 'bg-brand' : 'bg-visor'}`} />
+          {adapter.offline ? 'Offline' : 'Online'}
+        </span>
+        <button
+          onClick={() => setShowPrivacy(true)}
+          className="rounded-md border border-edge bg-panel px-3 py-1 text-xs font-medium text-moon hover:text-suit"
+        >
+          Privacy {tags.length > 0 && <span className="text-brand">· {tags.length}</span>}
+        </button>
+      </header>
+
+      {/* three resizable, collapsible panes */}
+      <PanelGroup
+        direction="horizontal"
+        autoSaveId="xcape-layout"
+        className="min-h-0 flex-1 overflow-hidden"
+      >
+        <Panel
+          ref={sidebarPanel}
+          collapsible
+          collapsedSize={0}
+          defaultSize={20}
+          minSize={12}
+          onCollapse={() => setSidebarOpen(false)}
+          onExpand={() => setSidebarOpen(true)}
+          className="min-w-0"
+        >
+          <Sidebar
+            paths={paths}
+            folders={folders}
+            active={activePath}
+            onSelect={selectNote}
+            onNewFile={(folder) => startDialog({ kind: 'new-file', base: folder })}
+            onNewFolder={(folder) => startDialog({ kind: 'new-folder', base: folder })}
+            onRename={(path, isFolder) => startDialog({ kind: 'rename', path, isFolder })}
+            onDuplicate={duplicateNote}
+            onDelete={deleteEntry}
+            onCopyPath={copyPath}
+          />
+        </Panel>
+
+        <PanelResizeHandle className="w-1 cursor-col-resize bg-edge transition-colors hover:bg-brand-edge data-[resize-handle-state=drag]:bg-brand" />
+
+        {/* editor */}
+        <Panel minSize={30} className="min-w-0">
+          <section className="flex h-full min-h-0 flex-col">
+            <div className="flex shrink-0 items-center justify-between border-b border-edge px-4 py-2">
+              <span className="truncate text-sm font-medium text-suit">{title ?? 'No note'}</span>
+              <div className="flex items-center gap-2">
+                <div className="flex items-center gap-0.5 rounded-md border border-edge p-0.5 text-xs">
+                  {(['edit', 'read'] as const).map((v) => (
+                    <button
+                      key={v}
+                      onClick={() => setCenterView(v)}
+                      className={`rounded px-2 py-0.5 transition ${
+                        centerView === v ? 'bg-brand-dim text-brand' : 'text-faint hover:text-moon'
+                      }`}
+                    >
+                      {v === 'edit' ? 'Edit' : 'Rendered'}
+                    </button>
+                  ))}
+                </div>
+                <button
+                  onClick={openExport}
+                  disabled={!activePath}
+                  title="Export as PDF or Markdown — share-safe or original"
+                  className="rounded-md border border-edge px-2 py-1 text-xs text-moon transition hover:text-suit disabled:opacity-40"
+                >
+                  ⇩ Export
+                </button>
+                <button
+                  onClick={toggleConvo}
+                  title={convoOpen ? 'Hide AI conversation' : 'Show AI conversation'}
+                  className={`rounded-md border px-2 py-1 text-xs transition ${
+                    convoOpen ? 'border-edge text-moon hover:text-suit' : 'border-brand-edge bg-brand-dim text-brand'
+                  }`}
+                >
+                  AI
+                </button>
+              </div>
+            </div>
+            {selection && (
+              <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-edge bg-raised px-4 py-1.5 text-xs">
+                <span className="text-faint">Tag</span>
+                <span className="max-w-[18rem] truncate rounded bg-void px-1.5 py-0.5 font-mono text-moon">{selection}</span>
+                <span className="text-faint">as</span>
+                {TAG_TYPES.map((t) => (
+                  <button
+                    key={t}
+                    onClick={() => addTag(selection, t)}
+                    className="rounded border border-edge px-2 py-0.5 text-moon transition hover:border-brand-edge hover:text-brand"
+                  >
+                    {t}
+                  </button>
+                ))}
+              </div>
+            )}
+            <div className="min-h-0 flex-1 overflow-hidden bg-panel">
+              {!activePath ? (
+                <div className="flex h-full items-center justify-center p-6 text-center text-sm text-faint">
+                  Create a note to begin.
+                </div>
+              ) : centerView === 'edit' ? (
+                <NoteEditor value={content} onChange={onEdit} onSelectionChange={setSelection} />
+              ) : (
+                <div className="h-full overflow-y-auto bg-void px-6 py-5">
+                  {content.trim() ? <Preview content={content} /> : <p className="text-sm text-faint">Nothing to render yet.</p>}
+                </div>
+              )}
+            </div>
+          </section>
+        </Panel>
+
+        <PanelResizeHandle className="w-1 cursor-col-resize bg-edge transition-colors hover:bg-brand-edge data-[resize-handle-state=drag]:bg-brand" />
+
+        {/* AI conversation */}
+        <Panel
+          ref={convoPanel}
+          collapsible
+          collapsedSize={0}
+          defaultSize={34}
+          minSize={20}
+          onCollapse={() => setConvoOpen(false)}
+          onExpand={() => setConvoOpen(true)}
+          className="min-w-0"
+        >
+          <ConversationPane
+            messages={activePath ? (messages[activePath] ?? []) : []}
+            draft={draft}
+            onDraft={setDraft}
+            onSend={review}
+            onInsert={insertIntoNote}
+            busy={busy}
+            disabled={!activePath}
+            providers={providers}
+            activeProvider={activeProvider}
+            onProvider={pickProvider}
+            online={!adapter.offline}
+            checkIn={checkIn}
+            onMark={markCommitment}
+            onNotYet={notYet}
+          />
+        </Panel>
+      </PanelGroup>
+
+      {exportPrep && activePath && (
+        <ExportDialog
+          noteTitle={title ?? 'note'}
+          safe={exportPrep.safe}
+          hidden={exportPrep.hidden}
+          onCancel={() => setExportPrep(null)}
+          onExport={(f, s) => void doExport(f, s)}
+        />
+      )}
+      {printJob &&
+        createPortal(
+          <div id="print-root">
+            <Preview content={printJob.text} light />
+            <div className="print-footer">{printJob.footer}</div>
+          </div>,
+          document.body,
+        )}
+
+      {/* send chokepoint */}
+      {preview && (
+        <PreviewDialog
+          result={preview}
+          adapter={adapter}
+          busy={busy}
+          onCancel={() => setPreview(null)}
+          onConfirm={confirmSend}
+          memory={activePath ? openFor(commitments, projectOf(activePath)).map((c) => c.text + (c.due ? ` (due ${c.due})` : '')) : []}
+        />
+      )}
+
+      {/* new-file / new-folder / rename dialog */}
+      {dialog && (
+        <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/50 p-4" onClick={() => setDialog(null)}>
+          <div className="w-full max-w-sm rounded-xl border border-edge bg-panel p-4" onClick={(e) => e.stopPropagation()}>
+            <h2 className="mb-2 text-sm font-semibold text-suit">
+              {dialog.kind === 'new-file'
+                ? `New note${dialog.base ? ` in ${dialog.base}` : ''}`
+                : dialog.kind === 'new-folder'
+                  ? `New folder${dialog.base ? ` in ${dialog.base}` : ''}`
+                  : `Rename ${dialog.isFolder ? 'folder' : 'note'}`}
+            </h2>
+            <input
+              autoFocus
+              value={dialogValue}
+              onChange={(e) => setDialogValue(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') void submitDialog()
+                if (e.key === 'Escape') setDialog(null)
+              }}
+              placeholder={dialog.kind === 'new-folder' ? 'Folder name' : 'Name — e.g. startup/pitch'}
+              className="w-full rounded-md border border-edge bg-void px-3 py-2 text-sm text-suit placeholder:text-faint focus:border-brand-edge focus:outline-none"
+            />
+            {dialog.kind !== 'rename' && (
+              <p className="mt-1 text-xs text-faint">
+                Use "/" for nested folders.{dialog.kind === 'new-file' ? ' ".md" is added automatically.' : ''}
+              </p>
+            )}
+            <div className="mt-3 flex justify-end gap-2">
+              <button onClick={() => setDialog(null)} className="rounded-md px-3 py-1.5 text-xs text-moon hover:text-suit">
+                Cancel
+              </button>
+              <button
+                onClick={() => void submitDialog()}
+                disabled={!dialogValue.trim()}
+                className="rounded-md bg-brand px-3 py-1.5 text-xs font-medium text-void hover:bg-brand/90 disabled:opacity-50"
+              >
+                {dialog.kind === 'rename' ? 'Rename' : 'Create'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* privacy slide-over */}
+      {showPrivacy && (
+        <div className="fixed inset-0 z-40 flex justify-end bg-black/40" onClick={() => setShowPrivacy(false)}>
+          <div
+            className="flex h-full w-full max-w-sm flex-col gap-4 overflow-y-auto border-l border-edge bg-panel p-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-suit">Privacy &amp; tags</h2>
+              <button onClick={() => setShowPrivacy(false)} className="text-faint hover:text-suit">
+                ×
+              </button>
+            </div>
+            <AiSettings config={aiConfig} onChange={setAiConfig} />
+            <SettingsPanel settings={settings} onChange={setSettings} />
+            <TagManager tags={tags} onChange={setTags} pendingValue="" onConsumePending={() => {}} />
+          </div>
+        </div>
+      )}
+
+      {/* vault gate — set a passphrase (first run) or unlock (new device) */}
+      {vaultGate !== 'none' && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-void/80 p-4">
+          <div className="w-full max-w-md rounded-xl border border-edge bg-panel p-5">
+            <h2 className={`text-base font-semibold ${vaultGate === 'corrupt' ? 'text-danger' : 'text-suit'}`}>
+              {vaultGate === 'setup' ? 'Protect your vault' : vaultGate === 'corrupt' ? 'Vault keys are damaged' : 'Unlock your vault'}
+            </h2>
+            <p className="mt-1 text-xs text-faint">
+              {vaultGate === 'setup'
+                ? `Choose a passphrase (at least ${MIN_PASSPHRASE} characters). It locks the private parts of your vault — the real values Xcape hides from the AI, your AI conversations and your commitments. On this computer you won’t be asked again. Write it down: it’s the only way to open your vault on a new device, we never see it, and it can’t be reset.`
+                : vaultGate === 'corrupt'
+                  ? 'The vault’s key file (.xcape/keys.json) exists but can’t be read. To protect your encrypted map and conversations, Xcape will not create a new vault over it. Restore keys.json from a backup, then restart. Your notes are unaffected.'
+                  : 'Enter your passphrase to decrypt this vault’s map. This device will then open silently next time.'}
+            </p>
+            {vaultGate !== 'corrupt' && (
+            <>
+            <input
+              autoFocus
+              type="password"
+              value={gatePass}
+              onChange={(e) => setGatePass(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !gateBusy) void submitGate()
+              }}
+              placeholder="Passphrase"
+              autoComplete="off"
+              className="mt-4 w-full rounded-md border border-edge bg-void px-3 py-2 text-sm text-suit placeholder:text-faint focus:border-brand-edge focus:outline-none"
+            />
+            {gateError && <p className="mt-2 text-xs text-danger">{gateError}</p>}
+            <button
+              onClick={() => void submitGate()}
+              disabled={!gatePass.trim() || gateBusy}
+              className="mt-4 w-full rounded-md bg-brand px-3 py-2 text-sm font-medium text-void hover:bg-brand/90 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {gateBusy ? 'Working…' : vaultGate === 'setup' ? 'Create vault' : 'Unlock'}
+            </button>
+            </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {flash && (
+        <div className="fixed bottom-5 left-1/2 z-50 -translate-x-1/2 rounded-full border border-brand-edge bg-brand-dim px-4 py-1.5 text-xs text-brand shadow-lg">
+          {flash}
+        </div>
+      )}
+    </div>
+  )
+}

@@ -1,0 +1,17 @@
+{
+  "name": "@xcape/engine",
+  "version": "0.1.0",
+  "description": "Xcape redaction engine — reversible, typed, persisted, encrypted tokenization for privacy-first AI.",
+  "type": "module",
+  "private": true,
+  "main": "src/index.ts",
+  "scripts": {
+    "test": "node --import tsx --test test/*.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2"
+  }
+}
