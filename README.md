@@ -19,6 +19,7 @@ You write plans, notes and diagrams in plain Markdown files on your own computer
 
 ### Prerequisites
 
+- **An OpenRouter API key** for the AI features. For now, Xcape connects to models only through [OpenRouter](https://openrouter.ai), and each person uses their own key. You enter it inside the app (see [Using a real AI model](#using-a-real-ai-model)); there's no `.env` file. Without a key, the app runs on an offline echo, so you can still try the whole flow.
 - **Node.js** 22 or newer, and npm
 - **Rust** (stable), via [rustup](https://rustup.rs). This is only needed for the desktop app.
 - **Linux desktop libraries** (Debian, Ubuntu or Kali):
@@ -66,11 +67,12 @@ In the browser, notes are stored in the browser's local storage rather than as f
 
 ### Using a real AI model
 
-1. Create a key at [openrouter.ai](https://openrouter.ai).
-2. In Xcape, open **Privacy → AI model**, paste the key and pick a model.
+1. Create a key at [openrouter.ai](https://openrouter.ai) → **Keys**, and add a few dollars of credit. Each message is billed to that key's account.
+2. Start Xcape, open **Privacy → AI model**, paste the key and pick a model. Claude Sonnet 5.5 is the default. Claude Haiku 5.5 is the cheapest good option for testing.
 3. Recommended: in your OpenRouter account settings, turn on zero-data-retention (ZDR) routing only.
+4. Send a message from the AI pane. You'll see exactly what's being sent and approve it first.
 
-Your key is kept on your computer and sent only to OpenRouter.
+Your key is kept on your computer, is sent only to OpenRouter, and never goes into the repo. Don't commit keys or share them in issues.
 
 ## Project layout
 
