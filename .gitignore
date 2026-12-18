@@ -22,3 +22,4 @@ grant-application-16vc.md
 
 # Documentation — kept on disk, not published
 *.md
+!/README.md
