@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { ReplyIssue } from '@engine'
 import { Preview } from './Preview.tsx'
 import { ModelPicker } from './ModelPicker.tsx'
@@ -138,17 +138,29 @@ export function ConversationPane({
   onNewNote?: () => void
 }) {
   const endRef = useRef<HTMLDivElement>(null)
+  // The composer floats over the bottom of the thread; pad the thread by its
+  // height so the last message can scroll clear of it.
+  const composerRef = useRef<HTMLDivElement>(null)
+  const [composerH, setComposerH] = useState(160)
+  useEffect(() => {
+    const el = composerRef.current
+    if (!el) return
+    const ro = new ResizeObserver(() => setComposerH(el.offsetHeight))
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [])
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [messages.length, busy])
 
   return (
-    <section className="flex h-full min-h-0 flex-col bg-void">
-      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-4">
+    <section className="relative h-full min-h-0 overflow-hidden bg-void">
+      {/* One continuous space background behind the thread AND the composer. */}
+      <SpaceBackdrop />
+      <div className="xc-noscroll absolute inset-0 space-y-3 overflow-y-auto px-4 pt-4" style={{ paddingBottom: composerH + 8 }}>
         {!disabled && checkIn.length > 0 && <CheckIn items={checkIn} onMark={onMark} onNotYet={onNotYet} />}
         {disabled || messages.length === 0 ? (
-          <div className="relative flex h-full flex-col items-center justify-center px-6 text-center">
-            <SpaceBackdrop />
+          <div className="relative flex min-h-full flex-col items-center justify-center px-6 text-center">
             {/* Logo slot: the helmet stands in until there's a real logo. */}
             <div className="xc-float relative mb-3">
               <Helmet size={76} className="drop-shadow-[0_6px_24px_rgba(91,140,240,0.25)]" />
@@ -207,7 +219,8 @@ export function ConversationPane({
         <div ref={endRef} />
       </div>
 
-      <div className="shrink-0 border-t border-edge p-3">
+      {/* Floats over the thread — no divider, same background. */}
+      <div ref={composerRef} className="absolute inset-x-0 bottom-0 p-3">
         {/* What the AI is for, in one look. Free typing stays below. */}
         <div className="mb-2 flex flex-wrap gap-1.5">
           {ACTIONS.map((a) => (
@@ -216,10 +229,10 @@ export function ConversationPane({
               onClick={() => onAction(a.id)}
               disabled={disabled || busy}
               title={a.hint}
-              className="rounded-full border border-edge bg-panel px-2.5 py-1 text-xs text-moon transition hover:border-brand-edge hover:text-brand disabled:opacity-40"
+              className="rounded-full border border-edge bg-panel px-2.5 py-1 text-xs text-white transition hover:border-brand-edge hover:text-brand disabled:cursor-not-allowed"
             >
               {a.label}
-              {hasSelection && a.id !== 'checkin' && <span className="ml-1 text-faint">· selection</span>}
+              {hasSelection && a.id !== 'checkin' && <span className="ml-1 text-white">· selection</span>}
             </button>
           ))}
         </div>

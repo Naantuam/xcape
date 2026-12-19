@@ -393,3 +393,7 @@ body {
 @media (prefers-reduced-motion: reduce) {
   .xc-drift, .xc-drift-slow, .xc-twinkle, .xc-float, .xc-starfield, .xc-starfield-far { animation: none; }
 }
+
+/* scrollable, but without a visible scrollbar (chat thread) */
+.xc-noscroll { scrollbar-width: none; }
+.xc-noscroll::-webkit-scrollbar { display: none; }
