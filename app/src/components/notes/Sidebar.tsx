@@ -186,24 +186,24 @@ export function Sidebar({
         {sel && (
           <>
             <IconBtn title={`Rename ${sel.isFolder ? 'folder' : 'note'}`} onClick={() => onRename(sel.path, sel.isFolder)}>
-              ✏️
+              <Icon d={PENCIL} />
             </IconBtn>
             {!sel.isFolder && (
               <IconBtn title="Duplicate note" onClick={() => onDuplicate(sel.path)}>
-                ⧉
+                <Icon d={COPY} />
               </IconBtn>
             )}
             <IconBtn danger title={`Delete ${sel.isFolder ? 'folder' : 'note'}`} onClick={() => onDelete(sel.path, sel.isFolder)}>
-              🗑
+              <Icon d={TRASH} />
             </IconBtn>
             <span className="mx-0.5 h-4 w-px bg-edge" />
           </>
         )}
         <IconBtn title={`New note in ${targetLabel}`} onClick={() => onNewFile(targetDir)}>
-          🗎
+          <Icon d={NEW_NOTE} />
         </IconBtn>
         <IconBtn title={`New folder in ${targetLabel}`} onClick={() => onNewFolder(targetDir)}>
-          🗀
+          <Icon d={NEW_FOLDER} />
         </IconBtn>
       </div>
 
@@ -297,4 +297,20 @@ function Item({ children, onClick, danger }: { children: React.ReactNode; onClic
 
 function Sep() {
   return <div className="my-1 border-t border-edge" />
+}
+
+// One consistent line-icon set (24-unit grid, stroke = currentColor) instead of mixed emoji.
+const PENCIL = 'M4 20h4L19 9l-4-4L4 16v4z M13.5 6.5l4 4'
+const COPY = 'M9 9h10v11H9z M5 15V4h10'
+const TRASH = 'M4 7h16 M9 7V4h6v3 M6 7l1 13h10l1-13 M10 11v6 M14 11v6'
+const NEW_NOTE = 'M6 3h8l4 4v14H6z M14 3v4h4 M12 11v6 M9 14h6'
+const NEW_FOLDER = 'M3 6h6l2 2h10v11H3z M12 11v5 M9.5 13.5h5'
+
+function Icon({ d }: { d: string }) {
+  return (
+    <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.7"
+      strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d={d} />
+    </svg>
+  )
 }

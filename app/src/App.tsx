@@ -41,6 +41,8 @@ import { ExportDialog } from './components/ExportDialog.tsx'
 import type { ExportFormat } from './components/ExportDialog.tsx'
 import { Sidebar } from './components/notes/Sidebar.tsx'
 import { NoteEditor } from './components/notes/NoteEditor.tsx'
+import { RichEditor } from './components/notes/RichEditor.tsx'
+import type { ProviderOption } from './components/notes/ModelPicker.tsx'
 import { Preview } from './components/notes/Preview.tsx'
 import { ConversationPane } from './components/notes/ConversationPane.tsx'
 import type { ChatMessage, CheckInItem } from './components/notes/ConversationPane.tsx'
@@ -131,7 +133,7 @@ export default function App() {
   const [messages, setMessages] = useState<Record<string, ChatMessage[]>>({}) // keyed by note path
   const [draft, setDraft] = useState('')
   const [pendingDraft, setPendingDraft] = useState('') // what the current preview-gate is about to send
-  const [centerView, setCenterView] = useState<'edit' | 'read'>('edit')
+  const [centerView, setCenterView] = useState<'write' | 'markdown'>('write')
 
   // --- accountability memory (redacted commitments, encrypted at rest) ---
   const [commitments, setCommitments] = useState<Commitment[]>([])
@@ -161,13 +163,19 @@ export default function App() {
   // Picker entries: offline echo, then each curated model (plus the saved model
   // if it's a custom id). Picking a model switches to OpenRouter and remembers it.
   const currentModel = aiConfig.model.trim() || DEFAULT_MODEL
-  const providers = [
-    { id: 'echo', label: 'Offline echo' },
-    ...(hasKey
-      ? [
-          ...MODEL_CHOICES.map((m) => ({ id: `or:${m.id}`, label: `${m.name} — ${m.note}` })),
-          ...(MODEL_CHOICES.some((m) => m.id === currentModel) ? [] : [{ id: `or:${currentModel}`, label: `${currentModel} (custom)` }]),
-        ]
+  // Every model is listed; without a key the cloud models are shown greyed
+  // out with the reason, so users can see what's available.
+  const noKeyReason = 'Add your OpenRouter key in Privacy → AI model'
+  const providers: ProviderOption[] = [
+    { id: 'echo', label: 'Offline echo', note: 'Nothing leaves this computer' },
+    ...MODEL_CHOICES.map((m) => ({
+      id: `or:${m.id}`,
+      label: m.name,
+      note: m.note,
+      disabled: hasKey ? undefined : noKeyReason,
+    })),
+    ...(hasKey && !MODEL_CHOICES.some((m) => m.id === currentModel)
+      ? [{ id: `or:${currentModel}`, label: currentModel, note: 'custom model' }]
       : []),
   ]
   const activeProvider = provider === 'openrouter' && hasKey ? `or:${currentModel}` : 'echo'
@@ -754,15 +762,18 @@ export default function App() {
               <span className="truncate text-sm font-medium text-suit">{title ?? 'No note'}</span>
               <div className="flex items-center gap-2">
                 <div className="flex items-center gap-0.5 rounded-md border border-edge p-0.5 text-xs">
-                  {(['edit', 'read'] as const).map((v) => (
+                  {(['write', 'markdown'] as const).map((v) => (
                     <button
                       key={v}
-                      onClick={() => setCenterView(v)}
+                      onClick={() => {
+                        setCenterView(v)
+                        setSelection('')
+                      }}
                       className={`rounded px-2 py-0.5 transition ${
                         centerView === v ? 'bg-brand-dim text-brand' : 'text-faint hover:text-moon'
                       }`}
                     >
-                      {v === 'edit' ? 'Edit' : 'Rendered'}
+                      {v === 'write' ? 'Write' : 'Markdown'}
                     </button>
                   ))}
                 </div>
@@ -806,12 +817,10 @@ export default function App() {
                 <div className="flex h-full items-center justify-center p-6 text-center text-sm text-faint">
                   Create a note to begin.
                 </div>
-              ) : centerView === 'edit' ? (
-                <NoteEditor value={content} onChange={onEdit} onSelectionChange={setSelection} />
+              ) : centerView === 'write' ? (
+                <RichEditor value={content} onChange={onEdit} onSelectionChange={setSelection} />
               ) : (
-                <div className="h-full overflow-y-auto bg-void px-6 py-5">
-                  {content.trim() ? <Preview content={content} /> : <p className="text-sm text-faint">Nothing to render yet.</p>}
-                </div>
+                <NoteEditor value={content} onChange={onEdit} onSelectionChange={setSelection} />
               )}
             </div>
           </section>

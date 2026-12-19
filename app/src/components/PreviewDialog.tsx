@@ -26,7 +26,7 @@ export function PreviewDialog({
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm">
       <div className="flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-edge-strong bg-panel shadow-2xl">
         <header className="flex items-center justify-between border-b border-edge px-5 py-3">
-          <h2 className="text-sm font-semibold text-suit">Review before it leaves the suit</h2>
+          <h2 className="text-sm font-semibold text-suit">Review before sending</h2>
           <button onClick={onCancel} className="text-faint hover:text-suit" aria-label="close">
             ×
           </button>
@@ -50,10 +50,8 @@ export function PreviewDialog({
           {!blocked && (
             <div>
               <div className="mb-1 flex items-center justify-between">
-                <h3 className="text-xs font-semibold uppercase tracking-wide text-faint">
-                  Exactly what {adapter.label} would receive
-                </h3>
-                <span className="text-[10px] text-faint">{result.placeholders.length} placeholder(s)</span>
+                <h3 className="text-xs font-semibold uppercase tracking-wide text-faint">What the AI will see</h3>
+                <span className="text-[11px] text-faint">{adapter.offline ? 'Offline echo — nothing leaves this computer' : adapter.label}</span>
               </div>
               <pre className="max-h-48 overflow-auto whitespace-pre-wrap rounded-md border border-edge bg-void p-3 font-mono text-xs leading-relaxed text-suit">
                 {withPlaceholders(result.redacted ?? '')}
@@ -95,16 +93,26 @@ export function PreviewDialog({
           {result.detections.length > 0 && (
             <div>
               <h3 className="mb-1 text-xs font-semibold uppercase tracking-wide text-faint">
-                Redacted ({result.detections.length})
+                Hidden from the AI ({result.detections.length})
               </h3>
               <div className="overflow-hidden rounded-md border border-edge">
                 <table className="w-full text-left text-xs">
+                  <thead className="bg-raised text-[10px] uppercase tracking-wide text-faint">
+                    <tr>
+                      <th className="px-2 py-1 font-medium">Your value · stays here</th>
+                      <th className="px-2 py-1 font-medium">The AI sees</th>
+                      <th className="px-2 py-1 font-medium">Type</th>
+                    </tr>
+                  </thead>
                   <tbody>
                     {result.detections.map((d, i) => (
-                      <tr key={i} className="border-b border-edge last:border-0">
+                      <tr key={i} className="border-t border-edge">
+                        <td className="px-2 py-1 font-mono text-suit">{d.original}</td>
                         <td className="px-2 py-1 font-mono text-brand">{d.placeholder}</td>
-                        <td className="px-2 py-1 text-faint">{d.cls}</td>
-                        <td className="px-2 py-1 text-[10px] uppercase text-faint">{d.source}</td>
+                        <td className="px-2 py-1 text-faint">
+                          {d.cls}
+                          {d.source !== 'auto' && <span className="ml-1 text-[10px] uppercase">· your tag</span>}
+                        </td>
                       </tr>
                     ))}
                   </tbody>

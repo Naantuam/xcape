@@ -28,11 +28,9 @@ export interface ModelAdapter {
  * is shown, so by the time the echoed body reaches the screen its placeholders
  * read as real values again — the redacted form the model actually saw is the
  * one shown in the approval gate, not here. The copy below is worded for that.
- * What this stub still makes visible:
- *   Scoped rehydration — the reply drops in a FOREIGN placeholder
- *   ({{SECRET_1_ffff}}) that was never part of this request. After
- *   rehydrateReply(reply, placeholders) it stays literal — a secret from
- *   another request can't be injected into this one.
+ * It used to drop in a foreign placeholder to show off the reply guard, but
+ * that made every first send show a warning. The guard is covered by
+ * engine/test/replyguard.test.ts instead.
  */
 export class OfflineEchoAdapter implements ModelAdapter {
   id = 'offline-echo'
@@ -46,12 +44,10 @@ export class OfflineEchoAdapter implements ModelAdapter {
     await new Promise((r) => setTimeout(r, 180))
     const body = redacted.trim() || '(nothing to send)'
     const text =
-      `Working only from what you shared:\n\n` +
-      `${body}\n\n` +
-      `— shown rehydrated, for your eyes only; the model received every tagged ` +
-      `value as a {{placeholder}} (the gate you approved is the exact text that ` +
-      `left). For reference, {{SECRET_1_ffff}} is a token from a different ` +
-      `request; watch it stay unresolved below.`
+      `**Offline echo** — no AI was contacted. This is your message exactly as an AI would receive it, ` +
+      `with your real values put back for your eyes only:\n\n` +
+      `> ${body.replace(/\n/g, '\n> ')}\n\n` +
+      `To get real answers, add your OpenRouter key in **Privacy → AI model**.`
     return { text }
   }
 }
