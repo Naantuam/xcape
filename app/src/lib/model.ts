@@ -92,6 +92,9 @@ const PRIVATE_ROUTING = { data_collection: 'deny', zdr: true } as const
  * redacted text ever crosses the network. The key stays on this machine and is
  * never logged. No user identity is attached to the request.
  */
+/** Longest reply we ask for: a structured plan + one diagram fits well inside this. */
+const MAX_REPLY_TOKENS = 4096
+
 export class OpenRouterAdapter implements ModelAdapter {
   id = 'openrouter'
   offline = false
@@ -121,10 +124,19 @@ export class OpenRouterAdapter implements ModelAdapter {
           { role: 'user', content: redacted },
         ],
         provider: PRIVATE_ROUTING,
+        // Without a cap OpenRouter reserves credit for the model's full output
+        // limit (e.g. 65k tokens) and refuses small balances with a 402.
+        max_tokens: MAX_REPLY_TOKENS,
       }),
     })
     if (!res.ok) {
       const detail = await res.text().catch(() => '')
+      if (res.status === 402) {
+        throw new Error(
+          `Not enough OpenRouter credit for ${this.model}. Add credit at openrouter.ai/settings/credits, ` +
+            `or pick a cheaper model (Claude Haiku 5.5 costs about 20× less than Sonnet).`,
+        )
+      }
       if (res.status === 404 && /endpoint|provider/i.test(detail)) {
         throw new Error(
           `No privacy-safe route for ${this.model}: Xcape only uses providers that don't train on or keep your data, ` +

@@ -66,7 +66,7 @@ export function ExportDialog({
             <div className="flex gap-2">
               <button className={opt(format === 'pdf')} onClick={() => setFormat('pdf')}>
                 <div className="font-medium">PDF</div>
-                <div className="mt-0.5 opacity-80">Opens the print dialog — choose “Save as PDF”</div>
+                <div className="mt-0.5 opacity-80">Opens the print dialog — choose “Save as PDF” (on Linux: “Print to File”)</div>
               </button>
               <button className={opt(format === 'md')} onClick={() => setFormat('md')}>
                 <div className="font-medium">Markdown</div>

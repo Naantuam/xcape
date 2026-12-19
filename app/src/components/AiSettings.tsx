@@ -27,6 +27,12 @@ export function AiSettings({ config, onChange }: { config: AiConfig; onChange: (
         Bring your own OpenRouter key. It is stored only on this machine and never logged. Only redacted text — the exact text you
         approve in the gate — is ever sent.
       </p>
+      <p className="mt-2 rounded-md border border-edge bg-void px-3 py-2 text-xs text-moon">
+        <span className="font-semibold text-suit">Privacy tip:</span> Xcape already asks OpenRouter to use only providers that
+        don't keep or train on your data. For a second lock, open your own OpenRouter account's privacy settings and turn on
+        the <span className="text-suit">zero data retention (ZDR) only</span> option. Pay-as-you-go: add credit at
+        openrouter.ai/settings/credits; a new account starts at $0.
+      </p>
 
       <label className="mt-3 block text-xs text-moon">OpenRouter API key</label>
       <div className="mt-1 flex gap-2">
