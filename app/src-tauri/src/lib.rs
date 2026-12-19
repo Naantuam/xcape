@@ -21,10 +21,17 @@ fn close_splashscreen(app: tauri::AppHandle) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
   tauri::Builder::default()
-    // Local filesystem access for the note vault (scoped to $APPLOCALDATA/xcape-vault
-    // in capabilities/default.json). This is the ONLY plugin that touches disk; it
-    // has no network capability.
+    // Local filesystem access for notes. The static scope (capabilities/default.json)
+    // only covers the original $APPLOCALDATA/xcape-vault; every other workspace
+    // folder is added at runtime, and ONLY when the user picks it in the native
+    // folder dialog. No plugin here has network capability.
     .plugin(tauri_plugin_fs::init())
+    // Native "Open folder" dialog. A folder the user picks is added to the fs
+    // scope (recursive), so Xcape can read/write that workspace and nothing else.
+    .plugin(tauri_plugin_dialog::init())
+    // Remembers those user-granted folders across restarts, so recent
+    // workspaces reopen without asking again. Must come after the fs plugin.
+    .plugin(tauri_plugin_persisted_scope::init())
     .setup(|app| {
       if cfg!(debug_assertions) {
         app.handle().plugin(

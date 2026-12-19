@@ -67,9 +67,18 @@ export function SpaceBackdrop() {
     [12, 18, 0.9], [38, 64, 0.6], [70, 22, 0.8], [88, 70, 0.5], [22, 82, 0.7], [55, 40, 0.4],
     [80, 45, 0.7], [6, 50, 0.5], [64, 88, 0.6], [94, 10, 0.8], [46, 12, 0.5], [30, 35, 0.4],
   ]
+  // a dimmer far layer that drifts the other way, for a little parallax depth
+  const far = [
+    [18, 28], [42, 76], [60, 8], [76, 58], [8, 92], [90, 34], [34, 50], [52, 94], [84, 86], [26, 6],
+  ]
   return (
     <div className="pointer-events-none absolute inset-0 overflow-hidden" aria-hidden="true">
-      <svg className="absolute inset-0 h-full w-full" preserveAspectRatio="none" viewBox="0 0 100 100">
+      <svg className="xc-starfield-far absolute -inset-[5%] h-[110%] w-[110%]" preserveAspectRatio="none" viewBox="0 0 100 100">
+        {far.map(([x, y], i) => (
+          <circle key={i} cx={x} cy={y} r="0.15" fill="#a6abb8" opacity={0.35} />
+        ))}
+      </svg>
+      <svg className="xc-starfield absolute -inset-[5%] h-[110%] w-[110%]" preserveAspectRatio="none" viewBox="0 0 100 100">
         {stars.map(([x, y, o], i) => (
           <circle key={i} cx={x} cy={y} r="0.25" fill="#eef0f4" opacity={o} className="xc-twinkle" style={{ animationDelay: `${i * 0.7}s` }} />
         ))}

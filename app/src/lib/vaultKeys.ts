@@ -68,6 +68,16 @@ function setDeviceKey(d: DeviceKey): void {
   localStorage.setItem(DEVICE_KEY_LS, JSON.stringify(d))
 }
 
+// One device key per computer, shared by every workspace on it. Replacing it
+// would silently break frictionless unlock for all the other workspaces.
+function deviceKeyForThisComputer(): DeviceKey {
+  const existing = getDeviceKey()
+  if (existing) return existing
+  const fresh = { deviceId: crypto.randomUUID(), key: randomKeyString() }
+  setDeviceKey(fresh)
+  return fresh
+}
+
 /** Thrown when keys.json exists but can't be used — never treat that as "no vault". */
 export class CorruptVaultError extends Error {}
 
@@ -112,15 +122,13 @@ export async function createVault(passphrase: string): Promise<string> {
   // Defence in depth: never overwrite an existing keys file, readable or not.
   if (await store.read(KEYS_PATH)) throw new Error('A vault already exists here — refusing to overwrite its keys.')
   const masterKey = randomKeyString()
-  const deviceKey = randomKeyString()
-  const deviceId = crypto.randomUUID()
+  const { deviceId, key: deviceKey } = deviceKeyForThisComputer()
   const keys: KeysFile = {
     v: 1,
     mkByPass: await encryptJSON(masterKey, passphrase), // passphrase → PBKDF2 (correct)
     mkByDevice: { [deviceId]: await encryptJSONWithKey(masterKey, deviceKey) }, // random key → raw
   }
   await writeKeys(keys)
-  setDeviceKey({ deviceId, key: deviceKey })
   return masterKey
 }
 
@@ -143,11 +151,9 @@ export async function unlockWithPassphrase(passphrase: string): Promise<string> 
   const keys = await readKeys()
   if (!keys) throw new Error('No vault to unlock.')
   const masterKey = await decryptJSON<string>(keys.mkByPass, passphrase) // passphrase → PBKDF2; throws if wrong
-  const deviceKey = randomKeyString()
-  const deviceId = crypto.randomUUID()
+  const { deviceId, key: deviceKey } = deviceKeyForThisComputer()
   keys.mkByDevice[deviceId] = await encryptJSONWithKey(masterKey, deviceKey)
   await writeKeys(keys)
-  setDeviceKey({ deviceId, key: deviceKey })
   return masterKey
 }
 

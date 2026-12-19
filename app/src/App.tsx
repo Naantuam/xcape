@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Panel, PanelGroup, PanelResizeHandle, type ImperativePanelHandle } from 'react-resizable-panels'
-import { invoke } from '@tauri-apps/api/core'
 import { Engine, defaultSettings } from '@engine'
 import type { Settings, Mode, PrepareResult } from '@engine'
 import { OfflineEchoAdapter, OpenRouterAdapter } from './lib/model.ts'
@@ -9,6 +8,10 @@ import type { ModelAdapter } from './lib/model.ts'
 import { loadAiConfig, saveAiConfig, DEFAULT_MODEL, MODEL_CHOICES } from './lib/aiConfig.ts'
 import { AiSettings } from './components/AiSettings.tsx'
 import { store } from './lib/store.ts'
+import type { Workspace } from './lib/workspaces.ts'
+import { workspacePrompt, actionPrompt, planNote, ACTIONS } from './lib/purpose.ts'
+import type { Goal, AiAction } from './lib/purpose.ts'
+import { GoalDialog } from './components/GoalDialog.tsx'
 import {
   vaultStatus,
   createVault,
@@ -33,6 +36,7 @@ import {
   applyUpdate,
   moveCommitments,
   dropCommitments,
+  WORKSPACE_PROJECT,
 } from './lib/accountability.ts'
 import type { Commitment } from './lib/accountability.ts'
 import { today } from './lib/accountability.ts'
@@ -110,7 +114,7 @@ const ECHO = new OfflineEchoAdapter()
 // guarding the server-side ciphertext against an offline guess. Require length.
 const MIN_PASSPHRASE = 10
 
-export default function App() {
+export default function App({ workspace, onClose }: { workspace: Workspace; onClose: () => void }) {
   // --- notes ---
   const [paths, setPaths] = useState<string[]>([])
   const [folders, setFolders] = useState<string[]>([])
@@ -133,10 +137,17 @@ export default function App() {
   const [messages, setMessages] = useState<Record<string, ChatMessage[]>>({}) // keyed by note path
   const [draft, setDraft] = useState('')
   const [pendingDraft, setPendingDraft] = useState('') // what the current preview-gate is about to send
+  const [pendingLabel, setPendingLabel] = useState('') // set when a job button (not typing) started it
   const [centerView, setCenterView] = useState<'write' | 'markdown'>('write')
 
   // --- accountability memory (redacted commitments, encrypted at rest) ---
   const [commitments, setCommitments] = useState<Commitment[]>([])
+
+  // --- purpose: this workspace's goal (encrypted in prefs; asked once) ---
+  const [goal, setGoal] = useState<Goal | null>(null)
+  const [editingGoal, setEditingGoal] = useState(false)
+  // The goal as the AI will see it for the request under review (redacted), or null.
+  const [pendingGoal, setPendingGoal] = useState<string | null>(null)
 
   // --- export (Demo polish) ---
   const [exportPrep, setExportPrep] = useState<{ safe: PrepareResult; hidden: number } | null>(null)
@@ -212,13 +223,6 @@ export default function App() {
     return engineInstance
   }
 
-  // Dismiss the native Tauri splash once mounted (no-op in the web dev build).
-  useEffect(() => {
-    if (!('__TAURI_INTERNALS__' in window)) return
-    const t = setTimeout(() => invoke('close_splashscreen').catch(() => {}), 400)
-    return () => clearTimeout(t)
-  }, [])
-
   // Load the note list on first mount.
   useEffect(() => {
     void (async () => {
@@ -279,9 +283,10 @@ export default function App() {
     const prefsJSON = await loadPrefs(mk)
     if (prefsJSON) {
       try {
-        const p = JSON.parse(prefsJSON) as { tags?: UserTag[]; settings?: Settings }
+        const p = JSON.parse(prefsJSON) as { tags?: UserTag[]; settings?: Settings; goal?: Goal }
         if (Array.isArray(p.tags)) setTags(p.tags)
         if (p.settings) setSettings(p.settings)
+        if (p.goal && typeof p.goal.text === 'string') setGoal(p.goal)
       } catch {
         /* ignore corrupt prefs blob */
       }
@@ -340,9 +345,9 @@ export default function App() {
   // Without this, a restart silently drops tags and resets Ultra → Standard.
   useEffect(() => {
     if (!masterKey) return
-    const t = window.setTimeout(() => void savePrefs(JSON.stringify({ tags, settings }), masterKey), 500)
+    const t = window.setTimeout(() => void savePrefs(JSON.stringify({ tags, settings, goal }), masterKey), 500)
     return () => clearTimeout(t)
-  }, [tags, settings, masterKey])
+  }, [tags, settings, goal, masterKey])
 
   async function submitGate() {
     if (!gatePass.trim()) return
@@ -374,7 +379,10 @@ export default function App() {
 
   function scheduleSave(path: string, value: string) {
     if (saveTimer.current) clearTimeout(saveTimer.current)
-    saveTimer.current = window.setTimeout(() => void store.write(path, value), 500)
+    // Bind the store now: if the user switches workspace before the timer fires,
+    // the write must still land in THIS workspace, never the next one.
+    const s = store
+    saveTimer.current = window.setTimeout(() => void s.write(path, value), 500)
   }
 
   async function flush() {
@@ -537,35 +545,123 @@ export default function App() {
   // --- conversation / redaction flow ---
   // Sending a chat message: redact the draft, show the preview gate. On approve,
   // the guarded reply becomes an assistant message (never auto-written to the doc).
-  function review() {
-    if (!activePath || !draft.trim()) return
+  function review(text = draft, label = '') {
+    if (!activePath || !text.trim()) return
+    setPendingLabel(label)
     const engine = getEngine()
     engine.settings = settings
-    setPendingDraft(draft)
-    setPreview(engine.prepareForSend(draft, { userTags: tags }))
+    const p = engine.prepareForSend(text, { userTags: tags })
+    // The goal goes out with every request, through the SAME wall: redacted
+    // with the current tags, and its warnings join the ones the user approves.
+    const g = goal ? engine.prepareForSend(goal.text, { userTags: tags }) : null
+    const goalOut = g && !g.blocked ? g.redacted : null
+    if (g && g.blocked) showFlash('Your goal couldn’t be redacted, so it won’t be sent this time')
+    setPendingGoal(goalOut)
+    setPendingDraft(text)
+    setPreview(
+      g && goalOut != null
+        ? {
+            ...p,
+            needsApproval: p.needsApproval || g.needsApproval,
+            warnings: [...p.warnings, ...g.warnings],
+            placeholders: [...new Set([...p.placeholders, ...g.placeholders])],
+          }
+        : p,
+    )
     persistMap() // new placeholders may have been interned
+  }
+
+  // Job buttons: the selection if there is one, else the whole note.
+  function runAction(action: AiAction) {
+    if (!activePath || busy) return
+    const text = actionPrompt(action, action === 'checkin' ? '' : selection || content)
+    const { label } = ACTIONS.find((a) => a.id === action)!
+    const scope = action === 'checkin' ? '' : selection ? ' · selection' : ' · whole note'
+    review(text, label + scope) // leaves whatever the user was typing untouched
+  }
+
+  // --- goal ---
+  // First commitment = the goal's deadline. Stored redacted, like every commitment.
+  function saveGoal(next: { text: string; due: string }) {
+    const engine = getEngine()
+    engine.settings = settings
+    const red = engine.prepareForSend(next.text, { userTags: tags })
+    persistMap()
+    const now = new Date().toISOString()
+    let commitmentId = goal?.commitmentId
+    const existing = commitments.find((c) => c.id === commitmentId && c.status === 'open')
+    if (red.redacted != null && next.due) {
+      if (existing) {
+        setCommitments((all) => all.map((c) => (c.id === existing.id ? { ...c, text: red.redacted!, due: next.due, updatedAt: now } : c)))
+      } else {
+        commitmentId = `c${Date.now().toString(36)}g`
+        setCommitments((all) => [
+          ...all,
+          {
+            id: commitmentId!,
+            project: WORKSPACE_PROJECT,
+            note: '',
+            text: red.redacted!,
+            due: next.due,
+            status: 'open',
+            createdAt: now,
+            updatedAt: now,
+          },
+        ])
+      }
+    } else if (existing && !next.due) {
+      setCommitments((all) => all.map((c) => (c.id === existing.id ? { ...c, text: red.redacted ?? c.text, due: '', updatedAt: now } : c)))
+    }
+    const first = !goal
+    setGoal({ text: next.text, due: next.due, commitmentId })
+    setEditingGoal(false)
+    if (first) void startPlan({ text: next.text, due: next.due })
+  }
+
+  // A new goal opens on a plan for it, never on a blank page.
+  async function startPlan(g: { text: string; due: string }) {
+    let path = 'Plan.md'
+    for (let n = 2; paths.includes(path); n++) path = `Plan ${n}.md`
+    try {
+      await flush()
+      await store.create(path, planNote(g))
+      await refresh()
+      await openNote(path)
+    } catch (e) {
+      showFlash(`Couldn't create the plan: ${e instanceof Error ? e.message : String(e)}`)
+    }
+  }
+
+  async function closeWorkspace() {
+    await flush()
+    onClose()
   }
 
   async function confirmSend() {
     if (!preview || preview.blocked || preview.redacted == null || !activePath) return
     const key = activePath
     const userText = pendingDraft
+    const label = pendingLabel
     setBusy(true)
     // Close the gate immediately; the user message goes into the thread now and
     // the reply (or an error) lands when the model answers.
     setPreview(null)
-    setDraft('')
+    if (!label) setDraft('') // a job button never consumed the typed draft
     setPendingDraft('')
+    setPendingLabel('')
     const base = Date.now()
-    setMessages((m) => ({ ...m, [key]: [...(m[key] ?? []), { id: base, role: 'user', text: userText }] }))
+    const userMsg: ChatMessage = { id: base, role: 'user', text: userText, ...(label ? { label } : {}) }
+    setMessages((m) => ({ ...m, [key]: [...(m[key] ?? []), userMsg] }))
     // Accountability context: this project's open commitments (already redacted).
     // Their placeholders join the allowed set — they are the user's own earlier
     // values — so the reply can name them; anything else stays foreign.
     const project = projectOf(key)
     const open = openFor(commitments, project)
     const allow = new Set([...preview.placeholders, ...open.flatMap((c) => placeholdersIn(c.text))])
+    const context = workspacePrompt(pendingGoal, goal?.due ?? '') + accountabilityPrompt(open, aiConfig.tone)
+    setPendingGoal(null)
     try {
-      const reply = await adapter.send(preview.redacted, accountabilityPrompt(open, aiConfig.tone))
+      const reply = await adapter.send(preview.redacted, context)
       const parsed = parseReply(reply.text, allow, new Set(open.map((c) => c.id)))
       const { check, rehydrated } = getEngine().rehydrateReplyGuarded(parsed.body, allow)
       const { next, summary } = applyUpdate(commitments, parsed, { project, note: key })
@@ -682,7 +778,25 @@ export default function App() {
           ☰
         </button>
         <span className="text-lg font-semibold tracking-tight text-suit">Xcape</span>
-        <span className="hidden text-xs text-faint sm:inline">the suit you wear to talk to AI</span>
+        <button
+          onClick={() => void closeWorkspace()}
+          title="Switch workspace"
+          className="flex max-w-[12rem] items-center gap-1 truncate rounded-md border border-edge px-2 py-1 text-xs text-moon transition hover:border-edge-strong hover:text-suit"
+        >
+          <span className="truncate">{workspace.name}</span>
+          <span className="text-faint">⇄</span>
+        </button>
+        {goal && (
+          <button
+            onClick={() => setEditingGoal(true)}
+            title="This workspace's goal: the AI keeps every answer on it. Click to edit."
+            className="hidden min-w-0 max-w-[28rem] items-center gap-1.5 truncate rounded-full border border-brand-edge bg-brand-dim/50 px-2.5 py-1 text-xs text-suit transition hover:bg-brand-dim md:flex"
+          >
+            <span className="shrink-0 text-brand">Goal</span>
+            <span className="truncate">{goal.text}</span>
+            {goal.due && <span className="shrink-0 text-faint">· {goal.due}</span>}
+          </button>
+        )}
 
         <div className="ml-auto flex items-center gap-1 rounded-lg border border-edge bg-panel p-1">
           {MODES.map((m) => {
@@ -843,10 +957,14 @@ export default function App() {
             messages={activePath ? (messages[activePath] ?? []) : []}
             draft={draft}
             onDraft={setDraft}
-            onSend={review}
+            onSend={() => review()}
+            onAction={runAction}
+            goal={goal?.text ?? null}
+            hasSelection={!!selection}
             onInsert={insertIntoNote}
             busy={busy}
             disabled={!activePath}
+            onNewNote={() => startDialog({ kind: 'new-file', base: '' })}
             providers={providers}
             activeProvider={activeProvider}
             onProvider={pickProvider}
@@ -882,9 +1000,13 @@ export default function App() {
           result={preview}
           adapter={adapter}
           busy={busy}
-          onCancel={() => setPreview(null)}
+          onCancel={() => {
+            setPreview(null)
+            setPendingGoal(null)
+          }}
           onConfirm={confirmSend}
           memory={activePath ? openFor(commitments, projectOf(activePath)).map((c) => c.text + (c.due ? ` (due ${c.due})` : '')) : []}
+          goal={pendingGoal}
         />
       )}
 
@@ -956,14 +1078,18 @@ export default function App() {
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-void/80 p-4">
           <div className="w-full max-w-md rounded-xl border border-edge bg-panel p-5">
             <h2 className={`text-base font-semibold ${vaultGate === 'corrupt' ? 'text-danger' : 'text-suit'}`}>
-              {vaultGate === 'setup' ? 'Protect your vault' : vaultGate === 'corrupt' ? 'Vault keys are damaged' : 'Unlock your vault'}
+              {vaultGate === 'setup'
+                ? `Protect “${workspace.name}”`
+                : vaultGate === 'corrupt'
+                  ? 'This workspace’s keys are damaged'
+                  : `Unlock “${workspace.name}”`}
             </h2>
             <p className="mt-1 text-xs text-faint">
               {vaultGate === 'setup'
-                ? `Choose a passphrase (at least ${MIN_PASSPHRASE} characters). It locks the private parts of your vault — the real values Xcape hides from the AI, your AI conversations and your commitments. On this computer you won’t be asked again. Write it down: it’s the only way to open your vault on a new device, we never see it, and it can’t be reset.`
+                ? `Choose a passphrase (at least ${MIN_PASSPHRASE} characters). It locks the private parts of this workspace — the real values Xcape hides from the AI, your AI conversations, your goal and your commitments. On this computer you won’t be asked again. Write it down: it’s the only way to open this workspace on a new device, we never see it, and it can’t be reset.`
                 : vaultGate === 'corrupt'
                   ? 'The vault’s key file (.xcape/keys.json) exists but can’t be read. To protect your encrypted map and conversations, Xcape will not create a new vault over it. Restore keys.json from a backup, then restart. Your notes are unaffected.'
-                  : 'Enter your passphrase to decrypt this vault’s map. This device will then open silently next time.'}
+                  : 'Enter this workspace’s passphrase. This computer will then open it without asking next time.'}
             </p>
             {vaultGate !== 'corrupt' && (
             <>
@@ -985,12 +1111,25 @@ export default function App() {
               disabled={!gatePass.trim() || gateBusy}
               className="mt-4 w-full rounded-md bg-brand px-3 py-2 text-sm font-medium text-void hover:bg-brand/90 disabled:cursor-not-allowed disabled:opacity-50"
             >
-              {gateBusy ? 'Working…' : vaultGate === 'setup' ? 'Create vault' : 'Unlock'}
+              {gateBusy ? 'Working…' : vaultGate === 'setup' ? 'Protect workspace' : 'Unlock'}
             </button>
             </>
             )}
+            <button onClick={() => void closeWorkspace()} className="mt-3 w-full text-center text-xs text-faint hover:text-suit">
+              ← Back to workspaces
+            </button>
           </div>
         </div>
+      )}
+
+      {/* the first question in every workspace, then editable from the header */}
+      {masterKey && vaultGate === 'none' && (!goal || editingGoal) && (
+        <GoalDialog
+          workspaceName={workspace.name}
+          initial={editingGoal ? goal : null}
+          onSave={saveGoal}
+          onCancel={editingGoal ? () => setEditingGoal(false) : undefined}
+        />
       )}
 
       {flash && (

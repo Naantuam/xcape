@@ -13,7 +13,7 @@ export type Tone = 'gentle' | 'balanced' | 'relentless'
 
 export type Commitment = {
   id: string
-  /** Project key: top-level folder of the note, or the note path at root. */
+  /** Project key: top-level folder of the note, the note path at root, or '' for the whole workspace. */
   project: string
   /** Note the commitment was made in. */
   note: string
@@ -62,9 +62,12 @@ export function isOverdue(c: Commitment, on = today()): boolean {
   return c.status === 'open' && !!c.due && c.due < on
 }
 
+/** Project key of commitments that belong to the whole workspace (e.g. its goal deadline). */
+export const WORKSPACE_PROJECT = ''
+
 export function openFor(all: Commitment[], project: string): Commitment[] {
   return all
-    .filter((c) => c.project === project && c.status === 'open')
+    .filter((c) => (c.project === project || c.project === WORKSPACE_PROJECT) && c.status === 'open')
     .sort((a, b) => (a.due || '9999').localeCompare(b.due || '9999'))
 }
 
@@ -99,7 +102,7 @@ How to behave:
 - If a commitment is OVERDUE, or the user's message touches one, address it first and by name: did it happen? If not, what blocked it, and what is the next concrete step and date?
 - Push back on weak plans: no owner, no date, no measurable outcome, or too much at once. Never flatter, never agree just to be agreeable. Keep it brief.
 - Tone — ${TONES[tone]}
-- If the user is just chatting or checking in, reply conversationally; produce structured docs and a diagram only when they are asking you to structure, plan or document something.
+- If the user is checking in on progress, reply conversationally and briefly; produce structured docs and a diagram only when they are asking you to structure, plan or document something.
 
 At the very END of every reply, output exactly one fenced block, nothing after it:
 \`\`\`xcape-commitments

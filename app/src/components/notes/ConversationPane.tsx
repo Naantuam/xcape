@@ -4,11 +4,15 @@ import { Preview } from './Preview.tsx'
 import { ModelPicker } from './ModelPicker.tsx'
 import { Helmet, SpaceBackdrop } from '../SpaceArt.tsx'
 import type { ProviderOption } from './ModelPicker.tsx'
+import { ACTIONS } from '../../lib/purpose.ts'
+import type { AiAction } from '../../lib/purpose.ts'
 
 export type ChatMessage = {
   id: number
   role: 'user' | 'assistant'
   text: string
+  /** Job-button sends show this short label instead of the full message (which includes the note). */
+  label?: string
   issues?: ReplyIssue[]
   /** What this reply changed in the accountability memory. */
   memo?: { added: number; done: number; dropped: number; ignored: boolean }
@@ -96,6 +100,9 @@ export function ConversationPane({
   draft,
   onDraft,
   onSend,
+  onAction,
+  goal,
+  hasSelection,
   onInsert,
   busy,
   disabled,
@@ -106,11 +113,17 @@ export function ConversationPane({
   checkIn = [],
   onMark,
   onNotYet,
+  onNewNote,
 }: {
   messages: ChatMessage[]
   draft: string
   onDraft: (v: string) => void
   onSend: () => void
+  /** A job button: builds the message from the note/selection and opens the review gate. */
+  onAction: (action: AiAction) => void
+  /** This workspace's goal (shown in the empty state). */
+  goal: string | null
+  hasSelection: boolean
   onInsert: (text: string) => void
   busy: boolean
   disabled: boolean
@@ -121,6 +134,8 @@ export function ConversationPane({
   checkIn?: CheckInItem[]
   onMark: (id: string, status: 'done' | 'dropped') => void
   onNotYet: (item: CheckInItem) => void
+  /** Shown in the empty state when no note is open: starts a new note. */
+  onNewNote?: () => void
 }) {
   const endRef = useRef<HTMLDivElement>(null)
   useEffect(() => {
@@ -131,19 +146,33 @@ export function ConversationPane({
     <section className="flex h-full min-h-0 flex-col bg-void">
       <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-4">
         {!disabled && checkIn.length > 0 && <CheckIn items={checkIn} onMark={onMark} onNotYet={onNotYet} />}
-        {disabled ? (
-          <p className="text-sm text-faint">Open a note to start a conversation.</p>
-        ) : messages.length === 0 ? (
+        {disabled || messages.length === 0 ? (
           <div className="relative flex h-full flex-col items-center justify-center px-6 text-center">
             <SpaceBackdrop />
             {/* Logo slot: the helmet stands in until there's a real logo. */}
-            <Helmet size={76} className="relative mb-3 drop-shadow-[0_6px_24px_rgba(91,140,240,0.25)]" />
+            <div className="xc-float relative mb-3">
+              <Helmet size={76} className="drop-shadow-[0_6px_24px_rgba(91,140,240,0.25)]" />
+            </div>
             <div className="relative text-3xl font-semibold tracking-tight text-suit">Xcape</div>
-            <p className="relative mt-3 max-w-xs text-sm text-faint">
-              Ask the AI to structure, plan or diagram this note. Everything is <span className="text-brand">redacted first</span>, and
-              you approve it before it leaves.
-            </p>
-            {!online && providers.every((p) => p.id === 'echo' || p.disabled) && (
+            {goal && (
+              <p className="relative mt-3 max-w-xs text-sm text-moon">
+                Working towards: <span className="text-suit">{goal}</span>
+              </p>
+            )}
+            {disabled && (
+              <>
+                <p className="relative mt-3 max-w-xs text-sm text-faint">Every conversation lives in a note. Start one and we'll work on it together.</p>
+                {onNewNote && (
+                  <button
+                    onClick={onNewNote}
+                    className="pointer-events-auto relative mt-4 rounded-md bg-brand px-4 py-2 text-sm font-medium text-void transition hover:bg-brand/90"
+                  >
+                    + Start a note
+                  </button>
+                )}
+              </>
+            )}
+            {!disabled && !online && providers.every((p) => p.id === 'echo' || p.disabled) && (
               <p className="relative mt-2 max-w-xs text-xs text-faint">
                 You're on the <span className="text-moon">offline echo</span>. To use a real model, add your OpenRouter key in{' '}
                 <span className="text-moon">Privacy → AI model</span>.
@@ -155,7 +184,7 @@ export function ConversationPane({
         {messages.map((m) =>
           m.role === 'user' ? (
             <div key={m.id} className="ml-6 whitespace-pre-wrap rounded-lg border border-edge bg-raised px-3 py-2 text-sm text-suit">
-              {m.text}
+              {m.label ? <span title={m.text}>{m.label}</span> : m.text}
             </div>
           ) : (
             <div key={m.id} className="mr-6">
@@ -179,6 +208,21 @@ export function ConversationPane({
       </div>
 
       <div className="shrink-0 border-t border-edge p-3">
+        {/* What the AI is for, in one look. Free typing stays below. */}
+        <div className="mb-2 flex flex-wrap gap-1.5">
+          {ACTIONS.map((a) => (
+            <button
+              key={a.id}
+              onClick={() => onAction(a.id)}
+              disabled={disabled || busy}
+              title={a.hint}
+              className="rounded-full border border-edge bg-panel px-2.5 py-1 text-xs text-moon transition hover:border-brand-edge hover:text-brand disabled:opacity-40"
+            >
+              {a.label}
+              {hasSelection && a.id !== 'checkin' && <span className="ml-1 text-faint">· selection</span>}
+            </button>
+          ))}
+        </div>
         <div className="flex items-end gap-2 rounded-xl border border-edge bg-panel px-3 py-2">
           <button disabled title="Attach a file — coming with the media phase" className="shrink-0 cursor-not-allowed text-faint opacity-50">
             📎
@@ -194,7 +238,7 @@ export function ConversationPane({
             }}
             disabled={disabled || busy}
             rows={2}
-            placeholder={disabled ? 'Open a note first' : 'Ask the AI…'}
+            placeholder={disabled ? 'Open a note first' : 'Ask about this goal…'}
             className="max-h-40 min-h-[2.5rem] flex-1 resize-none bg-transparent text-sm text-suit placeholder:text-faint focus:outline-none disabled:opacity-60"
           />
           <button disabled title="Voice — coming with the media phase" className="shrink-0 cursor-not-allowed text-faint opacity-50">

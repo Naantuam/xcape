@@ -1,8 +1,10 @@
-// Note storage, behind one FileStore interface:
-//   - TauriFileStore: real .md files on disk ($APPLOCALDATA/xcape-vault), the
-//     Obsidian-compatible goal — used in the desktop app.
-//   - LocalFileStore: localStorage — used in the plain-web dev build.
-// The UI is identical against either; the factory at the bottom picks by env.
+// Note storage, behind one FileStore interface. One store = one WORKSPACE:
+//   - TauriFileStore: real .md files in a folder on disk — the folder the user
+//     opened as a workspace (or the original $APPLOCALDATA/xcape-vault).
+//   - LocalFileStore: localStorage, one key set per workspace — used in the
+//     plain-web dev build.
+// The UI is identical against either. `store` below is the OPEN workspace's
+// store; workspaces.ts swaps it with setStore() when the user switches.
 // All methods are async so the two are interchangeable.
 
 export interface FileStore {
@@ -27,42 +29,45 @@ type Vault = Record<string, string>
 
 import { SEED } from './seed.ts'
 
-const KEY = 'xcape.vault.v1'
+// localStorage keys of the original single vault — kept as the "Xcape vault"
+// workspace so nothing already written there is lost.
+export const LEGACY_FILES_KEY = 'xcape.vault.v1'
+export const LEGACY_FOLDERS_KEY = 'xcape.folders.v1'
 
-
-function load(): Vault {
+function load(key: string, seed: boolean): Vault {
   try {
-    const raw = localStorage.getItem(KEY)
+    const raw = localStorage.getItem(key)
     if (!raw) {
-      localStorage.setItem(KEY, JSON.stringify(SEED))
-      return { ...SEED }
+      const first = seed ? { ...SEED } : {}
+      localStorage.setItem(key, JSON.stringify(first))
+      return first
     }
     return JSON.parse(raw) as Vault
   } catch {
-    return { ...SEED }
+    return seed ? { ...SEED } : {}
   }
 }
 
-function persist(v: Vault): void {
-  localStorage.setItem(KEY, JSON.stringify(v))
+function persist(key: string, v: Vault): void {
+  localStorage.setItem(key, JSON.stringify(v))
 }
 
 // Empty folders have no file to imply them, so track them explicitly.
-const FKEY = 'xcape.folders.v1'
-function loadFolders(): string[] {
+function loadFolders(key: string): string[] {
   try {
-    return JSON.parse(localStorage.getItem(FKEY) || '[]') as string[]
+    return JSON.parse(localStorage.getItem(key) || '[]') as string[]
   } catch {
     return []
   }
 }
-function persistFolders(f: string[]): void {
-  localStorage.setItem(FKEY, JSON.stringify([...new Set(f)].sort()))
+function persistFolders(key: string, f: string[]): void {
+  localStorage.setItem(key, JSON.stringify([...new Set(f)].sort()))
 }
 
 // ---------------------------------------------------------------------------
-// Tauri: real .md files on disk under $APPLOCALDATA/xcape-vault (Obsidian-style,
-// the user owns the files). Scoped in src-tauri/capabilities/default.json.
+// Tauri: real .md files on disk, the user owns them (Obsidian-style). A store is
+// rooted at a workspace folder. The fs scope only allows the original
+// $APPLOCALDATA/xcape-vault plus folders the user picked in the native dialog.
 // ---------------------------------------------------------------------------
 
 import {
@@ -77,13 +82,13 @@ import {
 } from '@tauri-apps/plugin-fs'
 import { appLocalDataDir, join } from '@tauri-apps/api/path'
 
-const ROOT = 'xcape-vault'
-const FS = { baseDir: BaseDirectory.AppLocalData } as const
-// rename() uses a different options shape than the single-path fs calls.
-const FS_RENAME = {
-  oldPathBaseDir: BaseDirectory.AppLocalData,
-  newPathBaseDir: BaseDirectory.AppLocalData,
-} as const
+/** Folder name of the original vault inside $APPLOCALDATA. */
+export const LEGACY_ROOT = 'xcape-vault'
+
+// Never descend into these: a workspace may be a code project, and walking
+// dependency/build folders would be slow and pointless (they hold no notes).
+const SKIP_DIRS = new Set(['node_modules', 'target', 'dist', 'build', 'vendor', '__pycache__', 'venv'])
+const MAX_DEPTH = 8
 
 function dirOf(path: string): string {
   const i = path.lastIndexOf('/')
@@ -92,11 +97,35 @@ function dirOf(path: string): string {
 
 export class TauriFileStore implements FileStore {
   private seeded = false
+  private readonly opts: { baseDir?: BaseDirectory }
+  private readonly renameOpts: { oldPathBaseDir?: BaseDirectory; newPathBaseDir?: BaseDirectory }
+
+  /**
+   * `root` is an absolute folder path, or (legacy) a folder name inside
+   * $APPLOCALDATA (`legacy`), which also gets the welcome notes when brand-new.
+   */
+  private readonly root: string
+  private readonly legacy: boolean
+
+  constructor(root: string, legacy = false) {
+    this.root = root
+    this.legacy = legacy
+    this.opts = legacy ? { baseDir: BaseDirectory.AppLocalData } : {}
+    this.renameOpts = legacy
+      ? { oldPathBaseDir: BaseDirectory.AppLocalData, newPathBaseDir: BaseDirectory.AppLocalData }
+      : {}
+  }
+
+  private at(rel: string): string {
+    return rel ? `${this.root}/${rel}` : this.root
+  }
 
   private async ensureRoot(): Promise<void> {
-    if (await fsExists(ROOT, FS)) return
-    await mkdir(ROOT, { ...FS, recursive: true })
-    if (!this.seeded) {
+    if (await fsExists(this.root, this.opts)) return
+    await mkdir(this.root, { ...this.opts, recursive: true })
+    // Only the original vault starts with the welcome notes; a new workspace
+    // starts from its goal (see App.tsx).
+    if (this.legacy && !this.seeded) {
       this.seeded = true
       for (const [path, content] of Object.entries(SEED)) {
         await this.writeInternal(path, content)
@@ -105,149 +134,184 @@ export class TauriFileStore implements FileStore {
   }
 
   private async ensureDir(sub: string): Promise<void> {
-    const target = sub ? `${ROOT}/${sub}` : ROOT
-    await mkdir(target, { ...FS, recursive: true }).catch(() => {})
+    await mkdir(this.at(sub), { ...this.opts, recursive: true }).catch(() => {})
   }
 
   private async writeInternal(path: string, content: string): Promise<void> {
     await this.ensureDir(dirOf(path))
-    await writeTextFile(`${ROOT}/${path}`, content, FS)
+    await writeTextFile(this.at(path), content, this.opts)
   }
 
-  private async walk(dir: string, prefix: string, files: string[], dirs: string[]): Promise<void> {
-    const entries = await readDir(dir, FS)
+  private async walk(rel: string, depth: number, files: string[], dirs: string[]): Promise<void> {
+    if (depth > MAX_DEPTH) return
+    let entries
+    try {
+      entries = await readDir(this.at(rel), this.opts)
+    } catch {
+      return // unreadable subfolder: skip it, don't fail the whole tree
+    }
     for (const e of entries) {
-      const rel = prefix ? `${prefix}/${e.name}` : e.name
+      const child = rel ? `${rel}/${e.name}` : e.name
       if (e.isDirectory) {
-        if (e.name.startsWith('.')) continue // hide .xcape and other dotfolders
-        dirs.push(rel)
-        await this.walk(`${dir}/${e.name}`, rel, files, dirs)
-      } else if (e.name.endsWith('.md')) files.push(rel)
+        // hide .xcape, .git and other dotfolders, and dependency/build folders
+        if (e.name.startsWith('.') || SKIP_DIRS.has(e.name)) continue
+        dirs.push(child)
+        await this.walk(child, depth + 1, files, dirs)
+      } else if (e.name.endsWith('.md')) files.push(child)
     }
   }
 
   async list(): Promise<string[]> {
     await this.ensureRoot()
     const files: string[] = []
-    await this.walk(ROOT, '', files, [])
+    await this.walk('', 0, files, [])
     return files.sort()
   }
   async folders(): Promise<string[]> {
     await this.ensureRoot()
     const dirs: string[] = []
-    await this.walk(ROOT, '', [], dirs)
+    await this.walk('', 0, [], dirs)
     return dirs.sort()
   }
   async read(path: string): Promise<string> {
-    return (await fsExists(`${ROOT}/${path}`, FS)) ? readTextFile(`${ROOT}/${path}`, FS) : ''
+    return (await fsExists(this.at(path), this.opts)) ? readTextFile(this.at(path), this.opts) : ''
   }
   async write(path: string, content: string): Promise<void> {
     await this.writeInternal(path, content)
   }
   async create(path: string, content = ''): Promise<void> {
-    if (await fsExists(`${ROOT}/${path}`, FS)) throw new Error(`"${path}" already exists`)
+    if (await fsExists(this.at(path), this.opts)) throw new Error(`"${path}" already exists`)
     await this.writeInternal(path, content)
   }
   async copy(from: string, to: string): Promise<void> {
-    if (await fsExists(`${ROOT}/${to}`, FS)) throw new Error(`"${to}" already exists`)
+    if (await fsExists(this.at(to), this.opts)) throw new Error(`"${to}" already exists`)
     await this.writeInternal(to, await this.read(from))
   }
   async remove(path: string): Promise<void> {
-    await fsRemove(`${ROOT}/${path}`, FS) // surface real failures to the caller
+    await fsRemove(this.at(path), this.opts) // surface real failures to the caller
   }
   async rename(from: string, to: string): Promise<void> {
-    if (await fsExists(`${ROOT}/${to}`, FS)) throw new Error(`"${to}" already exists`)
+    if (await fsExists(this.at(to), this.opts)) throw new Error(`"${to}" already exists`)
     await this.ensureDir(dirOf(to))
-    await fsRename(`${ROOT}/${from}`, `${ROOT}/${to}`, FS_RENAME)
+    await fsRename(this.at(from), this.at(to), this.renameOpts)
   }
   async mkdir(path: string): Promise<void> {
-    await mkdir(`${ROOT}/${path}`, { ...FS, recursive: true }).catch(() => {})
+    await mkdir(this.at(path), { ...this.opts, recursive: true }).catch(() => {})
   }
   async removeFolder(path: string): Promise<void> {
-    await fsRemove(`${ROOT}/${path}`, { ...FS, recursive: true }) // surface real failures
+    await fsRemove(this.at(path), { ...this.opts, recursive: true }) // surface real failures
   }
   async renameFolder(from: string, to: string): Promise<void> {
-    if (await fsExists(`${ROOT}/${to}`, FS)) throw new Error(`"${to}" already exists`)
+    if (await fsExists(this.at(to), this.opts)) throw new Error(`"${to}" already exists`)
     await this.ensureDir(dirOf(to))
-    await fsRename(`${ROOT}/${from}`, `${ROOT}/${to}`, FS_RENAME)
+    await fsRename(this.at(from), this.at(to), this.renameOpts)
   }
   async absolutePath(path: string): Promise<string | null> {
-    return join(await appLocalDataDir(), ROOT, path)
+    return this.legacy ? join(await appLocalDataDir(), this.root, path) : join(this.root, path)
   }
 }
 
 export class LocalFileStore implements FileStore {
+  private readonly filesKey: string
+  private readonly foldersKey: string
+  private readonly seed: boolean
+
+  constructor(filesKey: string, foldersKey: string, seed = false) {
+    this.filesKey = filesKey
+    this.foldersKey = foldersKey
+    this.seed = seed
+  }
+  private load(): Vault {
+    return load(this.filesKey, this.seed)
+  }
+  private persist(v: Vault): void {
+    persist(this.filesKey, v)
+  }
   async list(): Promise<string[]> {
     // hide .xcape (keys/map) and other dotfiles from the note tree
-    return Object.keys(load())
+    return Object.keys(this.load())
       .filter((k) => !k.split('/').some((s) => s.startsWith('.')))
       .sort()
   }
   async folders(): Promise<string[]> {
-    return loadFolders()
+    return loadFolders(this.foldersKey)
   }
   async read(path: string): Promise<string> {
-    return load()[path] ?? ''
+    return this.load()[path] ?? ''
   }
   async write(path: string, content: string): Promise<void> {
-    const v = load()
+    const v = this.load()
     v[path] = content
-    persist(v)
+    this.persist(v)
   }
   async create(path: string, content = ''): Promise<void> {
-    const v = load()
+    const v = this.load()
     if (v[path] !== undefined) throw new Error(`"${path}" already exists`)
     v[path] = content
-    persist(v)
+    this.persist(v)
   }
   async copy(from: string, to: string): Promise<void> {
-    const v = load()
+    const v = this.load()
     if (v[from] === undefined) return
     if (v[to] !== undefined) throw new Error(`"${to}" already exists`)
     v[to] = v[from]
-    persist(v)
+    this.persist(v)
   }
   async remove(path: string): Promise<void> {
-    const v = load()
+    const v = this.load()
     delete v[path]
-    persist(v)
+    this.persist(v)
   }
   async rename(from: string, to: string): Promise<void> {
-    const v = load()
+    const v = this.load()
     if (v[from] === undefined) return
     if (v[to] !== undefined) throw new Error(`"${to}" already exists`)
     v[to] = v[from]
     delete v[from]
-    persist(v)
+    this.persist(v)
   }
   async mkdir(path: string): Promise<void> {
-    persistFolders([...loadFolders(), path])
+    persistFolders(this.foldersKey, [...loadFolders(this.foldersKey), path])
   }
   async removeFolder(path: string): Promise<void> {
     const pre = path + '/'
-    const v = load()
+    const v = this.load()
     for (const k of Object.keys(v)) if (k === path || k.startsWith(pre)) delete v[k]
-    persist(v)
-    persistFolders(loadFolders().filter((d) => d !== path && !d.startsWith(pre)))
+    this.persist(v)
+    persistFolders(
+      this.foldersKey,
+      loadFolders(this.foldersKey).filter((d) => d !== path && !d.startsWith(pre)),
+    )
   }
   async renameFolder(from: string, to: string): Promise<void> {
     const pre = from + '/'
     const map = (k: string) => (k === from || k.startsWith(pre) ? to + k.slice(from.length) : k)
-    const v = load()
+    const v = this.load()
     for (const k of Object.keys(v)) {
       if (k === from || k.startsWith(pre)) {
         v[map(k)] = v[k]
         delete v[k]
       }
     }
-    persist(v)
-    persistFolders([...loadFolders().map(map), to])
+    this.persist(v)
+    persistFolders(this.foldersKey, [...loadFolders(this.foldersKey).map(map), to])
   }
   async absolutePath(): Promise<string | null> {
     return null
   }
 }
 
-// Real files on disk inside Tauri; localStorage in the plain-web dev build.
-export const store: FileStore =
-  '__TAURI_INTERNALS__' in window ? new TauriFileStore() : new LocalFileStore()
+export const isTauri = (): boolean => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
+
+/**
+ * The OPEN workspace's store. An ES-module live binding: every importer
+ * (App, vaultKeys) sees the new value after setStore(). Starts on the
+ * original vault until workspaces.ts opens one.
+ */
+export let store: FileStore = isTauri()
+  ? new TauriFileStore(LEGACY_ROOT, true)
+  : new LocalFileStore(LEGACY_FILES_KEY, LEGACY_FOLDERS_KEY, true)
+
+export function setStore(s: FileStore): void {
+  store = s
+}

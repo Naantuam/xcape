@@ -9,6 +9,7 @@ export function PreviewDialog({
   onCancel,
   onConfirm,
   memory = [],
+  goal = null,
 }: {
   result: PrepareResult
   adapter: ModelAdapter
@@ -17,6 +18,8 @@ export function PreviewDialog({
   onConfirm: () => void
   /** Redacted commitments that also go out as context (accountability memory). */
   memory?: string[]
+  /** The workspace goal (redacted) that goes out with every request. */
+  goal?: string | null
 }) {
   const blocked = result.blocked
   const needsApproval = result.needsApproval
@@ -59,18 +62,18 @@ export function PreviewDialog({
             </div>
           )}
 
-          {!blocked && memory.length > 0 && (
+          {!blocked && (goal || memory.length > 0) && (
             <div>
-              <h3 className="mb-1 text-xs font-semibold uppercase tracking-wide text-faint">
-                Also sent: your open commitments ({memory.length}, already redacted)
-              </h3>
+              <h3 className="mb-1 text-xs font-semibold uppercase tracking-wide text-faint">Also sent (already redacted)</h3>
               <ul className="max-h-32 space-y-1 overflow-auto rounded-md border border-edge bg-void p-2 font-mono text-xs text-moon">
+                {goal && <li>Goal: {withPlaceholders(goal)}</li>}
                 {memory.map((m, i) => (
                   <li key={i}>• {withPlaceholders(m)}</li>
                 ))}
               </ul>
               <p className="mt-1 text-[11px] text-faint">
-                So the AI can hold you to them. Plus Xcape's fixed instructions — no other text from your notes.
+                The goal keeps the AI on this workspace's purpose{memory.length > 0 ? ', and your open commitments let it hold you to them' : ''}. Plus
+                Xcape's fixed instructions — no other text from your notes.
               </p>
             </div>
           )}
