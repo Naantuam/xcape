@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react'
 import type { ReplyIssue } from '@engine'
 import { Preview } from './Preview.tsx'
 import { ModelPicker } from './ModelPicker.tsx'
+import { Helmet, SpaceBackdrop } from '../SpaceArt.tsx'
 import type { ProviderOption } from './ModelPicker.tsx'
 
 export type ChatMessage = {
@@ -37,8 +38,8 @@ function CheckIn({
 }) {
   const overdue = items.filter((i) => i.overdue).length
   return (
-    <div className="rounded-lg border border-visor-edge bg-visor-dim/40 px-3 py-2">
-      <div className="text-xs font-semibold text-visor">
+    <div className="rounded-lg border border-brand-edge bg-brand-dim/60 px-3 py-2">
+      <div className="text-xs font-semibold text-brand">
         Check-in · {items.length} open commitment{items.length > 1 ? 's' : ''}
         {overdue ? ` · ${overdue} overdue` : ''}
       </div>
@@ -133,15 +134,17 @@ export function ConversationPane({
         {disabled ? (
           <p className="text-sm text-faint">Open a note to start a conversation.</p>
         ) : messages.length === 0 ? (
-          <div className="flex h-full flex-col items-center justify-center px-6 text-center">
-            {/* Logo goes here once we have one. */}
-            <div className="text-3xl font-semibold tracking-tight text-suit">Xcape</div>
-            <p className="mt-3 max-w-xs text-sm text-faint">
+          <div className="relative flex h-full flex-col items-center justify-center px-6 text-center">
+            <SpaceBackdrop />
+            {/* Logo slot: the helmet stands in until there's a real logo. */}
+            <Helmet size={76} className="relative mb-3 drop-shadow-[0_6px_24px_rgba(91,140,240,0.25)]" />
+            <div className="relative text-3xl font-semibold tracking-tight text-suit">Xcape</div>
+            <p className="relative mt-3 max-w-xs text-sm text-faint">
               Ask the AI to structure, plan or diagram this note. Everything is <span className="text-brand">redacted first</span>, and
               you approve it before it leaves.
             </p>
             {!online && providers.every((p) => p.id === 'echo' || p.disabled) && (
-              <p className="mt-2 max-w-xs text-xs text-faint">
+              <p className="relative mt-2 max-w-xs text-xs text-faint">
                 You're on the <span className="text-moon">offline echo</span>. To use a real model, add your OpenRouter key in{' '}
                 <span className="text-moon">Privacy → AI model</span>.
               </p>

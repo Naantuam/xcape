@@ -695,7 +695,7 @@ export default function App() {
                 className={`rounded-md px-3 py-1 text-xs font-medium transition ${
                   active
                     ? m.id === 'ultra'
-                      ? 'bg-visor-dim text-visor ring-1 ring-visor-edge'
+                      ? 'bg-raised text-suit ring-1 ring-edge-strong'
                       : 'bg-brand-dim text-brand ring-1 ring-brand-edge'
                     : 'text-faint hover:text-moon'
                 }`}
@@ -708,11 +708,11 @@ export default function App() {
 
         <span
           className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs ${
-            adapter.offline ? 'border-brand-edge bg-brand-dim text-brand' : 'border-visor-edge bg-visor-dim text-visor'
+            'border-brand-edge bg-brand-dim text-brand'
           }`}
           title={adapter.note}
         >
-          <span className={`h-1.5 w-1.5 rounded-full ${adapter.offline ? 'bg-brand' : 'bg-visor'}`} />
+          <span className="h-1.5 w-1.5 rounded-full bg-brand" />
           {adapter.offline ? 'Offline' : 'Online'}
         </span>
         <button

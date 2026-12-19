@@ -57,7 +57,7 @@ export function ModelPicker({
           open ? 'border-brand-edge bg-raised text-suit' : 'border-transparent text-moon hover:border-edge hover:bg-panel hover:text-suit'
         }`}
       >
-        <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${online ? 'bg-visor' : 'bg-brand'}`} />
+        <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-brand" />
         <span className="truncate">{current?.label}</span>
         <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" strokeWidth="2" className="shrink-0 opacity-60" aria-hidden="true">
           <path d={open ? 'M6 15l6-6 6 6' : 'M6 9l6 6 6-6'} />

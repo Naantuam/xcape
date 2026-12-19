@@ -11,7 +11,7 @@ const chrome = EditorView.theme({
   '.cm-activeLine': { backgroundColor: 'rgba(255,255,255,0.025)' },
   '.cm-activeLineGutter': { backgroundColor: 'transparent' },
   '&.cm-focused': { outline: 'none' },
-  '.cm-content': { caretColor: '#27c05f' },
+  '.cm-content': { caretColor: '#5b8cf0' },
 })
 
 export function NoteEditor({

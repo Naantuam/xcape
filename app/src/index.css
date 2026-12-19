@@ -1,35 +1,38 @@
 @import "tailwindcss";
 
 /*
-  Xcape theme — drawn from the astronaut-on-the-moon image:
-  deep space, lunar-grey panels, bottle-green brand/"safe", visor-gold
-  warnings, Earth-blue info. The suit is the metaphor: at ease in a hostile
-  place because you're sealed in protection.
+  Xcape theme — black, blue and white, sampled from the astronaut-on-the-moon
+  image: deep-space black, spacesuit white, lunar greys, and Earth's ocean
+  blue (brightened, same hue) as the accent. Amber and red are kept only for
+  safety messages (needs approval / blocked). The suit is the metaphor: at
+  ease in a hostile place because you're sealed in protection.
 */
 @theme {
-  --color-void: #05070e;
-  --color-panel: #0d1019;
-  --color-raised: #141926;
-  --color-edge: #222a3a;
-  --color-edge-strong: #313b4f;
+  /* deep space */
+  --color-void: #050609;
+  --color-panel: #0b0d14;
+  --color-raised: #131620;
+  --color-edge: #22262f;
+  --color-edge-strong: #333845;
 
-  --color-suit: #eef1f6;
-  --color-moon: #9aa3b2;
-  --color-faint: #69748a;
+  /* spacesuit white → lunar grey */
+  --color-suit: #eef0f4;
+  --color-moon: #a6abb8;
+  --color-faint: #6b7080;
 
-  /* bottle / cooler green — brand + "cleared to send / safe" */
-  --color-brand: #27c05f;
-  --color-brand-dim: #0f2a1b;
-  --color-brand-edge: #1c6b3c;
+  /* Earth blue — brand, active, "cleared to send / safe" */
+  --color-brand: #5b8cf0;
+  --color-brand-dim: #0f1a33;
+  --color-brand-edge: #2c4a8c;
 
-  /* visor gold — "needs approval" (fail-closed warnings) */
+  /* amber — "needs approval" (fail-closed warnings) only */
   --color-visor: #e6ab3d;
   --color-visor-dim: #2a2112;
   --color-visor-edge: #6b541f;
 
-  /* Earth blue — informational */
-  --color-earth: #3f93c4;
-  --color-earth-dim: #10222e;
+  /* atmosphere blue — informational, links */
+  --color-earth: #8fb0f0;
+  --color-earth-dim: #121c30;
 
   /* muted red — blocked */
   --color-danger: #e2564f;
@@ -56,12 +59,12 @@ body {
 /* a faint starfield/vignette so the void reads as space, not just dark grey */
 #root {
   background:
-    radial-gradient(1200px 600px at 78% -10%, rgba(63, 147, 196, 0.1), transparent 60%),
-    radial-gradient(900px 500px at 12% 110%, rgba(39, 192, 95, 0.07), transparent 55%);
+    radial-gradient(1200px 600px at 78% -10%, rgba(91, 140, 240, 0.09), transparent 60%),
+    radial-gradient(900px 500px at 12% 110%, rgba(166, 171, 184, 0.04), transparent 55%);
 }
 
 ::selection {
-  background: rgba(39, 192, 95, 0.28);
+  background: rgba(91, 140, 240, 0.32);
 }
 
 /* thin, unobtrusive scrollbars that match the panels */
@@ -290,7 +293,7 @@ body {
   pointer-events: none;
 }
 .rich-editor ::selection {
-  background: rgba(39, 192, 95, 0.25);
+  background: rgba(91, 140, 240, 0.3);
 }
 /* Task lists: TipTap renders <li data-checked><label><input></label><div>…</div></li> */
 .rich-editor ul[data-type="taskList"] {
@@ -324,7 +327,7 @@ body {
   margin: 0.15em 0;
 }
 .rich-editor .selectedCell {
-  background: rgba(39, 192, 95, 0.12);
+  background: rgba(91, 140, 240, 0.14);
 }
 .rich-editor hr.ProseMirror-selectednode {
   border-top-color: var(--color-brand);
@@ -349,4 +352,21 @@ body {
   color: var(--color-faint);
   text-transform: uppercase;
   letter-spacing: 0.05em;
+}
+
+/* ---- space backdrop motion (subtle; off when the user prefers less motion) ---- */
+@keyframes xc-drift {
+  0% { transform: translate(0, 0) rotate(0deg); }
+  50% { transform: translate(14px, -6px) rotate(4deg); }
+  100% { transform: translate(0, 0) rotate(0deg); }
+}
+@keyframes xc-twinkle {
+  0%, 100% { opacity: 0.25; }
+  50% { opacity: 0.9; }
+}
+.xc-drift { animation: xc-drift 18s ease-in-out infinite; opacity: 0.8; }
+.xc-drift-slow { animation: xc-drift 26s ease-in-out infinite reverse; opacity: 0.6; }
+.xc-twinkle { animation: xc-twinkle 5s ease-in-out infinite; }
+@media (prefers-reduced-motion: reduce) {
+  .xc-drift, .xc-drift-slow, .xc-twinkle { animation: none; }
 }
