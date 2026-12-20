@@ -352,8 +352,9 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
   async function submitGate() {
     if (!gatePass.trim()) return
     // Count only meaningful characters — "a" + nine spaces must not pass.
-    if (vaultGate === 'setup' && gatePass.trim().length < MIN_PASSPHRASE) {
-      setGateError(`Use at least ${MIN_PASSPHRASE} characters — this is your only recovery key and can be attacked offline.`)
+    // Count only real characters: spaces anywhere don't add strength.
+    if (vaultGate === 'setup' && gatePass.replace(/\s/g, '').length < MIN_PASSPHRASE) {
+      setGateError(`Use at least ${MIN_PASSPHRASE} characters, not counting spaces — this is your only recovery key and can be attacked offline.`)
       return
     }
     setGateBusy(true)
@@ -714,7 +715,13 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
   async function doExport(format: ExportFormat, shareSafe: boolean) {
     if (!activePath || !exportPrep) return
     const { safe, hidden } = exportPrep
-    const text = shareSafe && safe.redacted != null ? labelPlaceholders(safe.redacted) : content
+    // Fail closed: a share-safe export must never fall back to the original.
+    if (shareSafe && (safe.blocked || safe.redacted == null)) {
+      setExportPrep(null)
+      showFlash('Export stopped: a share-safe copy couldn’t be made, so nothing was saved')
+      return
+    }
+    const text = shareSafe ? labelPlaceholders(safe.redacted!) : content
     const date = today()
     const footer = exportFooter(shareSafe, hidden, date)
     setExportPrep(null)
@@ -1086,7 +1093,7 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
             </h2>
             <p className="mt-1 text-xs text-faint">
               {vaultGate === 'setup'
-                ? `Choose a passphrase (at least ${MIN_PASSPHRASE} characters). It locks the private parts of this workspace — the real values Xcape hides from the AI, your AI conversations, your goal and your commitments. On this computer you won’t be asked again. Write it down: it’s the only way to open this workspace on a new device, we never see it, and it can’t be reset.`
+                ? `Choose a passphrase (at least ${MIN_PASSPHRASE} characters, not counting spaces). It locks the private parts of this workspace — the real values Xcape hides from the AI, your AI conversations, your goal and your commitments. On this computer you won’t be asked again. Write it down: it’s the only way to open this workspace on a new device, we never see it, and it can’t be reset.`
                 : vaultGate === 'corrupt'
                   ? 'The vault’s key file (.xcape/keys.json) exists but can’t be read. To protect your encrypted map and conversations, Xcape will not create a new vault over it. Restore keys.json from a backup, then restart. Your notes are unaffected.'
                   : 'Enter this workspace’s passphrase. This computer will then open it without asking next time.'}

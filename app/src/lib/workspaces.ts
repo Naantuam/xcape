@@ -6,7 +6,7 @@
 // folder paths — never goals or note text (those are in the encrypted .xcape/).
 
 import { BaseDirectory, exists as fsExists } from '@tauri-apps/plugin-fs'
-import { open as openDialog } from '@tauri-apps/plugin-dialog'
+import { invoke } from '@tauri-apps/api/core'
 import {
   TauriFileStore,
   LocalFileStore,
@@ -115,13 +115,18 @@ export function forgetWorkspace(id: string): void {
 const baseName = (p: string) => p.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || p
 
 /**
- * Native folder picker. The folder the user picks is added (recursively) to
- * Xcape's file-access scope by the dialog plugin, and remembered across
- * restarts by the persisted-scope plugin. Returns null if cancelled.
+ * Native folder picker, run on the Rust side (pick_workspace_folder): it
+ * refuses folders that are too broad (a drive root, your home folder or
+ * anything containing it) BEFORE granting access, then adds the folder to
+ * Xcape's file-access scope; persisted-scope remembers it across restarts.
+ * Returns null if cancelled; throws with a readable message if refused.
  */
 export async function pickFolder(title: string): Promise<string | null> {
-  const picked = await openDialog({ directory: true, recursive: true, multiple: false, title })
-  return typeof picked === 'string' ? picked : null
+  try {
+    return await invoke<string | null>('pick_workspace_folder', { title })
+  } catch (e) {
+    throw new Error(typeof e === 'string' ? e : e instanceof Error ? e.message : String(e))
+  }
 }
 
 /** A workspace for a folder on disk (reuses the entry if it's already listed). */

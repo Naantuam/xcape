@@ -18,6 +18,47 @@ fn close_splashscreen(app: tauri::AppHandle) {
   }
 }
 
+/// True for folders too broad to be a workspace: a filesystem/drive root, the
+/// user's home folder, or any folder that contains it (e.g. /home, C:\\Users).
+/// Granting one of those would give Xcape access to everything under it.
+fn too_broad(app: &tauri::AppHandle, path: &std::path::Path) -> bool {
+  let p = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+  if p.parent().is_none() {
+    return true; // "/" or "C:\\"
+  }
+  match app.path().home_dir() {
+    Ok(home) => {
+      let home = std::fs::canonicalize(&home).unwrap_or(home);
+      home.starts_with(&p)
+    }
+    Err(_) => false,
+  }
+}
+
+/// The ONLY way the app gains access to a folder outside its own data dir:
+/// the user picks it in the native dialog, it is checked here, and only then
+/// added (recursively) to the fs scope. persisted-scope remembers the grant.
+/// The webview cannot grant itself access to anything (no dialog/scope
+/// permission is exposed to it). Returns None if the user cancelled.
+#[tauri::command]
+async fn pick_workspace_folder(app: tauri::AppHandle, title: String) -> Result<Option<String>, String> {
+  use tauri_plugin_dialog::DialogExt;
+  use tauri_plugin_fs::FsExt;
+  // blocking_* is fine here: async commands run off the main thread.
+  let Some(picked) = app.dialog().file().set_title(title).blocking_pick_folder() else {
+    return Ok(None);
+  };
+  let path = picked.into_path().map_err(|e| e.to_string())?;
+  if too_broad(&app, &path) {
+    return Err(format!(
+      "“{}” is too broad to be a workspace — Xcape would get access to everything inside it. Pick or create a folder inside it instead.",
+      path.display()
+    ));
+  }
+  app.fs_scope().allow_directory(&path, true).map_err(|e| e.to_string())?;
+  Ok(Some(path.to_string_lossy().into_owned()))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
   tauri::Builder::default()
@@ -26,8 +67,8 @@ pub fn run() {
     // folder is added at runtime, and ONLY when the user picks it in the native
     // folder dialog. No plugin here has network capability.
     .plugin(tauri_plugin_fs::init())
-    // Native "Open folder" dialog. A folder the user picks is added to the fs
-    // scope (recursive), so Xcape can read/write that workspace and nothing else.
+    // Native "Open folder" dialog, used only from Rust (pick_workspace_folder),
+    // which checks the folder before granting access to it.
     .plugin(tauri_plugin_dialog::init())
     // Remembers those user-granted folders across restarts, so recent
     // workspaces reopen without asking again. Must come after the fs plugin.
@@ -43,7 +84,7 @@ pub fn run() {
       Ok(())
     })
     // register the command so the frontend's invoke("close_splashscreen") resolves
-    .invoke_handler(tauri::generate_handler![close_splashscreen])
+    .invoke_handler(tauri::generate_handler![close_splashscreen, pick_workspace_folder])
     .run(tauri::generate_context!())
     .expect("error while building tauri application");
 }

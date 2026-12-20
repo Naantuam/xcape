@@ -93,6 +93,12 @@ export function ExportDialog({
               </ul>
             </div>
           )}
+          {shareSafe && !safeBlocked && (
+            <p className="text-xs text-moon">
+              Only tagged items and detected secrets (emails, phone numbers, keys, passwords…) are hidden. Tag client and
+              people names, or switch to Ultra privacy, before sharing.
+            </p>
+          )}
           {!shareSafe && (
             <p className="text-xs text-visor">The original contains your real values. Don't share it unless you mean to.</p>
           )}
