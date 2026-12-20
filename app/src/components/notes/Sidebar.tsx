@@ -129,6 +129,9 @@ export function Sidebar({
   onDuplicate,
   onDelete,
   onCopyPath,
+  query = '',
+  onQuery,
+  hits = null,
 }: {
   paths: string[]
   folders: string[]
@@ -140,6 +143,10 @@ export function Sidebar({
   onDuplicate: (path: string) => void
   onDelete: (path: string, isFolder: boolean) => void
   onCopyPath: (path: string, relative: boolean) => void
+  /** Search (req #3): titles + text of every note, on this computer. */
+  query?: string
+  onQuery?: (q: string) => void
+  hits?: { path: string; snippet: string }[] | null
 }) {
   const tree = useMemo(() => buildTree(paths, folders), [paths, folders])
   const top = [...tree.children.values()].sort(sortNodes)
@@ -207,6 +214,35 @@ export function Sidebar({
         </IconBtn>
       </div>
 
+      {onQuery && (
+        <div className="border-b border-edge px-2 py-1.5">
+          <input
+            value={query}
+            onChange={(e) => onQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') onQuery('')
+            }}
+            placeholder="Search notes"
+            className="w-full rounded-md border border-edge bg-void px-2 py-1 text-xs text-suit placeholder:text-faint focus:border-brand-edge focus:outline-none"
+          />
+        </div>
+      )}
+
+      {hits ? (
+        <div className="min-h-0 flex-1 overflow-y-auto py-1">
+          {hits.length === 0 && <p className="px-3 py-2 text-xs text-faint">Nothing found.</p>}
+          {hits.map((h) => (
+            <button
+              key={h.path}
+              onClick={() => onSelect(h.path)}
+              className={`block w-full px-3 py-1.5 text-left hover:bg-raised ${h.path === active ? 'bg-brand-dim' : ''}`}
+            >
+              <div className="truncate text-sm text-suit">{h.path.replace(/\.md$/, '')}</div>
+              {h.snippet && <div className="line-clamp-2 text-xs text-faint">{h.snippet}</div>}
+            </button>
+          ))}
+        </div>
+      ) : (
       <div
         className="min-h-0 flex-1 overflow-y-auto py-1"
         onClick={(e) => {
@@ -228,6 +264,7 @@ export function Sidebar({
           />
         ))}
       </div>
+      )}
 
       {menu && (
         <>

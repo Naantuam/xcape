@@ -114,6 +114,10 @@ export function ConversationPane({
   onMark,
   onNotYet,
   onNewNote,
+  onStartIdea,
+  readImage,
+  transcribe,
+  record,
 }: {
   messages: ChatMessage[]
   draft: string
@@ -136,8 +140,72 @@ export function ConversationPane({
   onNotYet: (item: CheckInItem) => void
   /** Shown in the empty state when no note is open: starts a new note. */
   onNewNote?: () => void
+  /** Idea-first start: shown while no note is open. */
+  onStartIdea?: (idea: string) => void
+  /** Local OCR (req #1): image → text on this computer. */
+  readImage?: (img: Blob) => Promise<string>
+  /** Local speech-to-text (req #2): audio → text on this computer. */
+  transcribe?: (audio: Blob) => Promise<string>
+  record?: () => Promise<{ stop: () => Promise<Blob> }>
 }) {
   const endRef = useRef<HTMLDivElement>(null)
+  const [idea, setIdea] = useState('')
+  const [reading, setReading] = useState('')
+  const fileRef = useRef<HTMLInputElement>(null)
+  const audioRef = useRef<HTMLInputElement>(null)
+  const [recorder, setRecorder] = useState<{ stop: () => Promise<Blob> } | null>(null)
+
+  async function addAudio(audio: Blob) {
+    if (!transcribe) return
+    setReading('Turning speech into text on this computer…')
+    try {
+      const text = (await transcribe(audio)).trim()
+      if (!text) {
+        setReading('No speech found in that recording.')
+        return
+      }
+      onDraft(`${draft.trim() ? draft.trim() + '\n\n' : ''}${text}`)
+      setReading('')
+    } catch (e) {
+      setReading(`Couldn't transcribe it: ${e instanceof Error ? e.message : String(e)}`)
+    }
+  }
+
+  // 🎤: record from the microphone; with no microphone, pick an audio file
+  // (e.g. a voice memo from your phone) instead.
+  async function toggleVoice() {
+    if (recorder) {
+      setRecorder(null)
+      void addAudio(await recorder.stop())
+      return
+    }
+    try {
+      if (!record || !navigator.mediaDevices?.getUserMedia) throw new Error('no microphone')
+      setRecorder(await record())
+      setReading('● Recording — click 🎤 again to stop')
+    } catch {
+      setReading('No microphone available — pick a recording instead.')
+      audioRef.current?.click()
+    }
+  }
+
+  // An image becomes TEXT here, locally; only that text can be sent, and only
+  // through the review gate. The image itself never leaves this computer.
+  async function addImage(img: Blob) {
+    if (!readImage) return
+    setReading('Reading the image on this computer…')
+    try {
+      const text = (await readImage(img)).trim()
+      if (!text) {
+        setReading('No text found in that image.')
+        return
+      }
+      onDraft(`${draft.trim() ? draft.trim() + '\n\n' : ''}Text from an image:\n${text}`)
+      setReading('')
+    } catch (e) {
+      setReading(`Couldn't read the image: ${e instanceof Error ? e.message : String(e)}`)
+    }
+  }
   // The composer floats over the bottom of the thread; pad the thread by its
   // height so the last message can scroll clear of it.
   const composerRef = useRef<HTMLDivElement>(null)
@@ -171,18 +239,44 @@ export function ConversationPane({
                 Working towards: <span className="text-suit">{goal}</span>
               </p>
             )}
-            {disabled && (
-              <>
-                <p className="relative mt-3 max-w-xs text-sm text-faint">Every conversation lives in a note. Start one and we'll work on it together.</p>
-                {onNewNote && (
+            {disabled && onStartIdea && (
+              <div className="relative mt-4 w-full max-w-sm text-left">
+                <label className="block text-center text-sm text-suit">What’s the idea?</label>
+                <textarea
+                  value={idea}
+                  onChange={(e) => setIdea(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.shiftKey && idea.trim()) {
+                      e.preventDefault()
+                      onStartIdea(idea)
+                      setIdea('')
+                    }
+                  }}
+                  rows={2}
+                  placeholder="e.g. A booking page so clients can pick a meeting slot"
+                  className="mt-2 w-full resize-none rounded-lg border border-edge bg-panel px-3 py-2 text-sm text-suit placeholder:text-faint focus:border-brand-edge focus:outline-none"
+                />
+                <div className="mt-2 flex items-center justify-between">
+                  {onNewNote ? (
+                    <button onClick={onNewNote} className="text-xs text-faint hover:text-suit">
+                      or start a blank note
+                    </button>
+                  ) : (
+                    <span />
+                  )}
                   <button
-                    onClick={onNewNote}
-                    className="pointer-events-auto relative mt-4 rounded-md bg-brand px-4 py-2 text-sm font-medium text-void transition hover:bg-brand/90"
+                    onClick={() => {
+                      onStartIdea(idea)
+                      setIdea('')
+                    }}
+                    disabled={!idea.trim()}
+                    className="rounded-md bg-brand px-4 py-1.5 text-sm font-medium text-void transition hover:bg-brand/90 disabled:opacity-40"
                   >
-                    + Start a note
+                    Start
                   </button>
-                )}
-              </>
+                </div>
+                <p className="mt-2 text-center text-[11px] text-faint">Makes a note around it and asks the AI to plan it. You review before anything is sent.</p>
+              </div>
             )}
             {!disabled && !online && providers.every((p) => p.id === 'echo' || p.disabled) && (
               <p className="relative mt-2 max-w-xs text-xs text-faint">
@@ -237,10 +331,44 @@ export function ConversationPane({
           ))}
         </div>
         <div className="flex items-end gap-2 rounded-xl border border-edge bg-panel px-3 py-2">
-          <button disabled title="Attach a file — coming with the media phase" className="shrink-0 cursor-not-allowed text-faint opacity-50">
+          <button
+            onClick={() => fileRef.current?.click()}
+            disabled={!readImage || disabled || busy}
+            title="Add a screenshot, photo or voice memo — read on this computer; the file never leaves"
+            className="shrink-0 text-white transition hover:text-brand disabled:cursor-not-allowed disabled:opacity-50"
+          >
             📎
           </button>
+          <input
+            ref={fileRef}
+            type="file"
+            accept="image/*,audio/*"
+            className="hidden"
+            onChange={(e) => {
+              const f = e.target.files?.[0]
+              e.target.value = ''
+              if (f) void (f.type.startsWith('audio/') ? addAudio(f) : addImage(f))
+            }}
+          />
+          <input
+            ref={audioRef}
+            type="file"
+            accept="audio/*"
+            className="hidden"
+            onChange={(e) => {
+              const f = e.target.files?.[0]
+              e.target.value = ''
+              if (f) void addAudio(f)
+            }}
+          />
           <textarea
+            onPaste={(e) => {
+              const img = [...e.clipboardData.items].find((i) => i.type.startsWith('image/'))?.getAsFile()
+              if (img && readImage) {
+                e.preventDefault()
+                void addImage(img)
+              }
+            }}
             value={draft}
             onChange={(e) => onDraft(e.target.value)}
             onKeyDown={(e) => {
@@ -254,7 +382,12 @@ export function ConversationPane({
             placeholder={disabled ? 'Open a note first' : 'Ask about this goal…'}
             className="max-h-40 min-h-[2.5rem] flex-1 resize-none bg-transparent text-sm text-suit placeholder:text-faint focus:outline-none disabled:opacity-60"
           />
-          <button disabled title="Voice — coming with the media phase" className="shrink-0 cursor-not-allowed text-faint opacity-50">
+          <button
+            onClick={() => void toggleVoice()}
+            disabled={!transcribe || disabled || busy}
+            title={recorder ? 'Stop and turn it into text' : 'Speak — turned into text on this computer; the audio never leaves'}
+            className={`shrink-0 transition disabled:cursor-not-allowed disabled:opacity-50 ${recorder ? 'animate-pulse text-danger' : 'text-white hover:text-brand'}`}
+          >
             🎤
           </button>
           <button
@@ -265,6 +398,7 @@ export function ConversationPane({
             Send
           </button>
         </div>
+        {reading && <p className="mt-1 text-xs text-moon">{reading}</p>}
         <div className="mt-1.5 flex items-center justify-between gap-2">
           <ModelPicker options={providers} value={activeProvider} onChange={onProvider} online={online} />
           <span className="truncate text-[11px] text-faint">You review it before it's sent</span>

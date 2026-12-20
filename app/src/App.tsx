@@ -12,6 +12,13 @@ import type { Workspace } from './lib/workspaces.ts'
 import { workspacePrompt, actionPrompt, planNote, ACTIONS } from './lib/purpose.ts'
 import type { Goal, AiAction } from './lib/purpose.ts'
 import { GoalDialog } from './components/GoalDialog.tsx'
+import { CaptureDialog } from './components/CaptureDialog.tsx'
+import { TodayView } from './components/TodayView.tsx'
+import type { TodayItem } from './components/TodayView.tsx'
+import { appendCapture, searchNotes, INBOX } from './lib/capture.ts'
+import { readImageText } from './lib/ocr.ts'
+import { transcribe, startRecording } from './lib/voice.ts'
+import type { NoteText } from './lib/capture.ts'
 import {
   vaultStatus,
   createVault,
@@ -40,7 +47,8 @@ import {
 } from './lib/accountability.ts'
 import type { Commitment } from './lib/accountability.ts'
 import { today } from './lib/accountability.ts'
-import { labelPlaceholders, countHidden, exportPath, exportFooter } from './lib/exportDoc.ts'
+import { labelPlaceholders, countHidden, exportPath, exportFooter, identityLine, shareText } from './lib/exportDoc.ts'
+import type { Identity, Signature } from './lib/exportDoc.ts'
 import { ExportDialog } from './components/ExportDialog.tsx'
 import type { ExportFormat } from './components/ExportDialog.tsx'
 import { Sidebar } from './components/notes/Sidebar.tsx'
@@ -138,7 +146,24 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
   const [draft, setDraft] = useState('')
   const [pendingDraft, setPendingDraft] = useState('') // what the current preview-gate is about to send
   const [pendingLabel, setPendingLabel] = useState('') // set when a job button (not typing) started it
-  const [centerView, setCenterView] = useState<'write' | 'markdown'>('write')
+  const [centerView, setCenterView] = useState<'today' | 'write' | 'markdown'>('write')
+
+  // --- daily-driver home + capture + search (req #4, #3) ---
+  // Per-workspace, on this computer only: recently opened note paths and the
+  // last day Today was shown. (Paths only — never note text.)
+  const recentKey = `xcape.ws.${workspace.id}.recent`
+  const homeDayKey = `xcape.ws.${workspace.id}.homeDay`
+  const [recent, setRecent] = useState<string[]>(() => {
+    try {
+      const v = JSON.parse(localStorage.getItem(recentKey) || '[]') as string[]
+      return Array.isArray(v) ? v : []
+    } catch {
+      return []
+    }
+  })
+  const [captureNotes, setCaptureNotes] = useState<NoteText[] | null>(null) // non-null = capture open
+  const [query, setQuery] = useState('')
+  const [searchIndex, setSearchIndex] = useState<NoteText[] | null>(null)
 
   // --- accountability memory (redacted commitments, encrypted at rest) ---
   const [commitments, setCommitments] = useState<Commitment[]>([])
@@ -148,6 +173,9 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
   const [editingGoal, setEditingGoal] = useState(false)
   // The goal as the AI will see it for the request under review (redacted), or null.
   const [pendingGoal, setPendingGoal] = useState<string | null>(null)
+
+  // --- identity for shares (req #11): saved encrypted, used only when ticked ---
+  const [identity, setIdentity] = useState<Identity>({ name: '', company: '' })
 
   // --- export (Demo polish) ---
   const [exportPrep, setExportPrep] = useState<{ safe: PrepareResult; hidden: number } | null>(null)
@@ -227,9 +255,15 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
   useEffect(() => {
     void (async () => {
       const list = await refresh()
-      if (list.length) {
-        setActivePath(list[0])
-        setContent(await store.read(list[0]))
+      const resume = recent.find((p) => list.includes(p)) ?? list[0]
+      if (resume) {
+        setActivePath(resume)
+        setContent(await store.read(resume))
+      }
+      // The first time a workspace is opened each day, start on Today.
+      if (localStorage.getItem(homeDayKey) !== today() && list.length) {
+        localStorage.setItem(homeDayKey, today())
+        setCenterView('today')
       }
     })()
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -283,7 +317,8 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
     const prefsJSON = await loadPrefs(mk)
     if (prefsJSON) {
       try {
-        const p = JSON.parse(prefsJSON) as { tags?: UserTag[]; settings?: Settings; goal?: Goal }
+        const p = JSON.parse(prefsJSON) as { tags?: UserTag[]; settings?: Settings; goal?: Goal; identity?: Identity }
+        if (p.identity && typeof p.identity.name === 'string') setIdentity(p.identity)
         if (Array.isArray(p.tags)) setTags(p.tags)
         if (p.settings) setSettings(p.settings)
         if (p.goal && typeof p.goal.text === 'string') setGoal(p.goal)
@@ -331,6 +366,24 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
     [commitments, activePath, masterKey, engineInstance],
   )
 
+  // Every open commitment in this workspace, for Today. Rehydrated for display only.
+  const todayItems = useMemo<TodayItem[]>(
+    () =>
+      masterKey
+        ? commitments
+            .filter((c) => c.status === 'open')
+            .sort((a, b) => (a.due || '9999').localeCompare(b.due || '9999'))
+            .map((c) => ({
+              id: c.id,
+              text: engineInstance.rehydrateReply(c.text, placeholdersIn(c.text)),
+              due: c.due,
+              overdue: isOverdue(c),
+              note: c.note,
+            }))
+        : [],
+    [commitments, masterKey, engineInstance],
+  )
+
   function markCommitment(id: string, status: 'done' | 'dropped') {
     const now = new Date().toISOString()
     setCommitments((all) => all.map((c) => (c.id === id ? { ...c, status, updatedAt: now } : c)))
@@ -345,9 +398,9 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
   // Without this, a restart silently drops tags and resets Ultra → Standard.
   useEffect(() => {
     if (!masterKey) return
-    const t = window.setTimeout(() => void savePrefs(JSON.stringify({ tags, settings, goal }), masterKey), 500)
+    const t = window.setTimeout(() => void savePrefs(JSON.stringify({ tags, settings, goal, identity }), masterKey), 500)
     return () => clearTimeout(t)
-  }, [tags, settings, goal, masterKey])
+  }, [tags, settings, goal, identity, masterKey])
 
   async function submitGate() {
     if (!gatePass.trim()) return
@@ -394,11 +447,21 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
     if (activePath) await store.write(activePath, content)
   }
 
+  function rememberRecent(path: string) {
+    setRecent((r) => {
+      const next = [path, ...r.filter((p) => p !== path)].slice(0, 8)
+      localStorage.setItem(recentKey, JSON.stringify(next))
+      return next
+    })
+  }
+
   async function selectNote(path: string) {
+    if (centerView === 'today') setCenterView('write')
     if (path === activePath) return
     await flush()
     setActivePath(path)
     setContent(await store.read(path))
+    rememberRecent(path)
   }
 
   function onEdit(v: string) {
@@ -407,8 +470,70 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
   }
 
   async function openNote(path: string) {
+    if (centerView === 'today') setCenterView('write')
     setActivePath(path)
     setContent(await store.read(path))
+    rememberRecent(path)
+  }
+
+  // --- capture (req #2, #3) ---
+  async function loadAllNotes(): Promise<NoteText[]> {
+    const list = paths.filter((p) => !p.startsWith('exports/'))
+    return Promise.all(list.map(async (path) => ({ path, content: path === activePath ? content : await store.read(path) })))
+  }
+
+  async function openCapture() {
+    setCaptureNotes(await loadAllNotes())
+  }
+
+  async function saveCapture(dest: string, text: string) {
+    setCaptureNotes(null)
+    const d = new Date()
+    const stamp = `${today()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+    try {
+      if (dest === activePath) {
+        if (saveTimer.current) {
+          clearTimeout(saveTimer.current)
+          saveTimer.current = null
+        }
+        const next = appendCapture(content, text, stamp)
+        setContent(next)
+        await store.write(dest, next)
+      } else {
+        const existing = paths.includes(dest) ? await store.read(dest) : dest === INBOX ? '# Inbox\n' : ''
+        await store.write(dest, appendCapture(existing, text, stamp))
+        await refresh()
+      }
+      setSearchIndex(null) // contents changed
+      showFlash(`Captured to ${dest.replace(/\.md$/, '')}`)
+    } catch (e) {
+      showFlash(`Capture failed: ${e instanceof Error ? e.message : String(e)}`)
+    }
+  }
+
+  // --- search (req #3): titles + text, on this computer ---
+  async function onSearch(q: string) {
+    setQuery(q)
+    if (q.trim() && !searchIndex) setSearchIndex(await loadAllNotes())
+    if (!q.trim()) setSearchIndex(null) // rebuild fresh next time
+  }
+  const searchHits = query.trim() && searchIndex ? searchNotes(query, searchIndex) : null
+
+  // --- Today (req #4) ---
+  async function newIdea() {
+    await flush()
+    setActivePath(null) // the AI pane shows "What's the idea?"
+    setContent('')
+    setCenterView('write')
+    convoPanel.current?.expand()
+  }
+
+  function checkInFromToday() {
+    const path = activePath ?? recent.find((p) => paths.includes(p)) ?? paths[0]
+    if (!path) return showFlash('Create a note first')
+    setCenterView('write')
+    if (path !== activePath) void openNote(path)
+    runAction('checkin', '', path)
   }
 
   // Open the new-file / new-folder / rename dialog prefilled appropriately.
@@ -546,8 +671,9 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
   // --- conversation / redaction flow ---
   // Sending a chat message: redact the draft, show the preview gate. On approve,
   // the guarded reply becomes an assistant message (never auto-written to the doc).
-  function review(text = draft, label = '') {
-    if (!activePath || !text.trim()) return
+  // `path` is passed when a note was just opened and state hasn't caught up yet.
+  function review(text = draft, label = '', path = activePath) {
+    if (!path || !text.trim()) return
     setPendingLabel(label)
     const engine = getEngine()
     engine.settings = settings
@@ -573,12 +699,12 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
   }
 
   // Job buttons: the selection if there is one, else the whole note.
-  function runAction(action: AiAction) {
-    if (!activePath || busy) return
-    const text = actionPrompt(action, action === 'checkin' ? '' : selection || content)
+  function runAction(action: AiAction, source?: string, path = activePath) {
+    if (!path || busy) return
+    const text = actionPrompt(action, action === 'checkin' ? '' : (source ?? (selection || content)))
     const { label } = ACTIONS.find((a) => a.id === action)!
-    const scope = action === 'checkin' ? '' : selection ? ' · selection' : ' · whole note'
-    review(text, label + scope) // leaves whatever the user was typing untouched
+    const scope = action === 'checkin' ? '' : source === undefined && selection ? ' · selection' : ' · whole note'
+    review(text, label + scope, path) // leaves whatever the user was typing untouched
   }
 
   // --- goal ---
@@ -628,8 +754,31 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
       await store.create(path, planNote(g))
       await refresh()
       await openNote(path)
+      runAction('plan', planNote(g), path) // the AI starts on the goal straight away
     } catch (e) {
       showFlash(`Couldn't create the plan: ${e instanceof Error ? e.message : String(e)}`)
+    }
+  }
+
+  // Idea-first start (req #14): one sentence → a note built around it, with the
+  // AI already on it (the review gate opens; nothing is sent without approval).
+  async function startFromIdea(idea: string) {
+    const text = idea.trim()
+    if (!text) return
+    // eslint-disable-next-line no-control-regex
+    const words = text.replace(/[\\/:*?"<>|#\u0000-\u001f]/g, ' ').split(/\s+/).filter(Boolean)
+    const stem = (words.slice(0, 6).join(' ') || 'Idea').replace(/^\.+/, '')
+    let path = `${stem}.md`
+    for (let n = 2; paths.includes(path); n++) path = `${stem} ${n}.md`
+    try {
+      await flush()
+      const body = `# ${stem}\n\n${text}\n`
+      await store.create(path, body)
+      await refresh()
+      await openNote(path)
+      runAction('plan', body, path)
+    } catch (e) {
+      showFlash(`Couldn't create the note: ${e instanceof Error ? e.message : String(e)}`)
     }
   }
 
@@ -712,7 +861,7 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
     setExportPrep({ safe, hidden: countHidden(safe.redacted ?? '') })
   }
 
-  async function doExport(format: ExportFormat, shareSafe: boolean) {
+  async function doExport(format: ExportFormat, shareSafe: boolean, sig: Signature) {
     if (!activePath || !exportPrep) return
     const { safe, hidden } = exportPrep
     // Fail closed: a share-safe export must never fall back to the original.
@@ -723,12 +872,21 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
     }
     const text = shareSafe ? labelPlaceholders(safe.redacted!) : content
     const date = today()
-    const footer = exportFooter(shareSafe, hidden, date)
+    const footer = exportFooter(shareSafe, hidden, date, identityLine(identity, sig))
     setExportPrep(null)
+    if (format === 'copy') {
+      try {
+        await navigator.clipboard.writeText(shareText(text, footer))
+        showFlash(shareSafe ? `Copied share-safe text · ${hidden} value${hidden === 1 ? '' : 's'} hidden` : 'Copied the original text')
+      } catch {
+        showFlash('Couldn’t reach the clipboard — try Markdown instead')
+      }
+      return
+    }
     if (format === 'md') {
       const path = exportPath(activePath, shareSafe, date)
       try {
-        await store.write(path, `${text.replace(/\s*$/, '')}\n\n---\n*${footer}*\n`)
+        await store.write(path, shareText(text, footer))
         await refresh()
         showFlash(`Saved ${path}`)
       } catch (e) {
@@ -792,6 +950,22 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
         >
           <span className="truncate">{workspace.name}</span>
           <span className="text-faint">⇄</span>
+        </button>
+        <button
+          onClick={() => setCenterView(centerView === 'today' ? 'write' : 'today')}
+          title="Today: your goal, what's due, where you left off"
+          className={`rounded-md border px-2 py-1 text-xs transition ${
+            centerView === 'today' ? 'border-brand-edge bg-brand-dim text-brand' : 'border-edge text-white hover:border-edge-strong'
+          }`}
+        >
+          Today
+        </button>
+        <button
+          onClick={() => void openCapture()}
+          title="Capture a thought or a screenshot — Xcape files it in the right note"
+          className="rounded-md border border-edge px-2 py-1 text-xs text-white transition hover:border-edge-strong"
+        >
+          + Capture
         </button>
         {goal && (
           <button
@@ -871,6 +1045,9 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
             onDuplicate={duplicateNote}
             onDelete={deleteEntry}
             onCopyPath={copyPath}
+            query={query}
+            onQuery={(q) => void onSearch(q)}
+            hits={searchHits}
           />
         </Panel>
 
@@ -901,10 +1078,10 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
                 <button
                   onClick={openExport}
                   disabled={!activePath}
-                  title="Export as PDF or Markdown — share-safe or original"
+                  title="Share: copy share-safe text, or save a PDF or Markdown file"
                   className="rounded-md border border-edge px-2 py-1 text-xs text-moon transition hover:text-suit disabled:opacity-40"
                 >
-                  ⇩ Export
+                  ⇪ Share
                 </button>
                 <button
                   onClick={toggleConvo}
@@ -934,9 +1111,23 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
               </div>
             )}
             <div className="min-h-0 flex-1 overflow-hidden bg-panel">
-              {!activePath ? (
+              {centerView === 'today' ? (
+                <TodayView
+                  workspaceName={workspace.name}
+                  goal={goal?.text ?? null}
+                  goalDue={goal?.due ?? ''}
+                  today={today()}
+                  items={todayItems}
+                  recent={recent.filter((p) => paths.includes(p)).slice(0, 5)}
+                  onOpenNote={(p) => void selectNote(p)}
+                  onMark={markCommitment}
+                  onCapture={() => void openCapture()}
+                  onCheckIn={checkInFromToday}
+                  onNewIdea={() => void newIdea()}
+                />
+              ) : !activePath ? (
                 <div className="flex h-full items-center justify-center p-6 text-center text-sm text-faint">
-                  Create a note to begin.
+                  Type your idea in the AI pane to start a note around it.
                 </div>
               ) : centerView === 'write' ? (
                 <RichEditor value={content} onChange={onEdit} onSelectionChange={setSelection} />
@@ -972,6 +1163,10 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
             busy={busy}
             disabled={!activePath}
             onNewNote={() => startDialog({ kind: 'new-file', base: '' })}
+            onStartIdea={(idea) => void startFromIdea(idea)}
+            readImage={readImageText}
+            transcribe={transcribe}
+            record={startRecording}
             providers={providers}
             activeProvider={activeProvider}
             onProvider={pickProvider}
@@ -989,7 +1184,9 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
           safe={exportPrep.safe}
           hidden={exportPrep.hidden}
           onCancel={() => setExportPrep(null)}
-          onExport={(f, s) => void doExport(f, s)}
+          identity={identity}
+          onIdentity={setIdentity}
+          onExport={(f, s, sig) => void doExport(f, s, sig)}
         />
       )}
       {printJob &&
@@ -1127,6 +1324,10 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
             </button>
           </div>
         </div>
+      )}
+
+      {captureNotes && (
+        <CaptureDialog notes={captureNotes} activePath={activePath} readImage={readImageText} onSave={(d, t) => void saveCapture(d, t)} onCancel={() => setCaptureNotes(null)} />
       )}
 
       {/* the first question in every workspace, then editable from the header */}

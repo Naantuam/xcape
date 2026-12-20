@@ -73,7 +73,25 @@ pub fn run() {
     // Remembers those user-granted folders across restarts, so recent
     // workspaces reopen without asking again. Must come after the fs plugin.
     .plugin(tauri_plugin_persisted_scope::init())
+    // Voice capture (🎤): the microphone is allowed when the app asks for it,
+    // which only happens after the user clicks 🎤. Camera, screen, location and
+    // everything else keep the webview's default (denied).
+    .on_permission_request(|_, kind| match kind {
+      tauri::webview::PermissionKind::Microphone => tauri::webview::PermissionResponse::Allow,
+      _ => tauri::webview::PermissionResponse::Default,
+    })
     .setup(|app| {
+      // Linux WebKitGTK ships with getUserMedia switched off; turn on media
+      // capture so the permission request above can happen at all.
+      #[cfg(target_os = "linux")]
+      if let Some(main) = app.get_webview_window("main") {
+        let _ = main.with_webview(|wv| {
+          use webkit2gtk::{SettingsExt, WebViewExt};
+          if let Some(settings) = wv.inner().settings() {
+            settings.set_enable_media_stream(true);
+          }
+        });
+      }
       if cfg!(debug_assertions) {
         app.handle().plugin(
           tauri_plugin_log::Builder::default()
