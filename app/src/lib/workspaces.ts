@@ -70,7 +70,12 @@ export async function adoptLegacyVault(): Promise<void> {
 export async function reachable(ws: Workspace): Promise<boolean> {
   if (ws.kind !== 'folder' || !ws.path) return true
   try {
-    return await fsExists(ws.path)
+    if (!(await fsExists(ws.path))) return false
+    // Grants from before this fix lack the workspace's own .xcape/ folder
+    // (dot-folders need an explicit grant on Linux/macOS). Rust only adds it
+    // for a folder the user already picked.
+    await invoke('allow_workspace_data', { path: ws.path })
+    return true
   } catch {
     return false // outside the remembered scope: the user must pick it again
   }

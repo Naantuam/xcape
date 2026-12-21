@@ -11,6 +11,9 @@ export interface ModelReply {
   text: string
 }
 
+/** An earlier turn of this note's conversation, already redacted. */
+export type Turn = { role: 'user' | 'assistant'; content: string }
+
 export interface ModelAdapter {
   id: string
   label: string
@@ -18,8 +21,12 @@ export interface ModelAdapter {
   offline: boolean
   /** One-line description of where the redacted text goes. */
   note: string
-  /** `context` is extra system instructions (already redacted), e.g. the accountability memory. */
-  send(redacted: string, context?: string): Promise<ModelReply>
+  /**
+   * `context` is extra system instructions (already redacted), e.g. the goal,
+   * the open note and the accountability memory. `history` is the recent
+   * conversation (already redacted), oldest first.
+   */
+  send(redacted: string, context?: string, history?: Turn[]): Promise<ModelReply>
 }
 
 /**
@@ -38,8 +45,9 @@ export class OfflineEchoAdapter implements ModelAdapter {
   offline = true
   note = 'Reflects the redacted text back locally. Nothing leaves this machine.'
 
-  async send(redacted: string, _context?: string): Promise<ModelReply> {
+  async send(redacted: string, _context?: string, _history?: Turn[]): Promise<ModelReply> {
     void _context // the echo has no system prompt; context is shown in the gate instead
+    void _history
     // tiny delay so the UI's pending state is visible; still fully local
     await new Promise((r) => setTimeout(r, 180))
     const body = redacted.trim() || '(nothing to send)'
@@ -105,7 +113,7 @@ export class OpenRouterAdapter implements ModelAdapter {
     this.label = `OpenRouter · ${model}`
   }
 
-  async send(redacted: string, context = ''): Promise<ModelReply> {
+  async send(redacted: string, context = '', history: Turn[] = []): Promise<ModelReply> {
     const res = await fetch(OPENROUTER_URL, {
       method: 'POST',
       headers: {
@@ -117,6 +125,7 @@ export class OpenRouterAdapter implements ModelAdapter {
         model: this.model,
         messages: [
           { role: 'system', content: STRUCTURING_PROMPT + context },
+          ...history,
           { role: 'user', content: redacted },
         ],
         provider: PRIVATE_ROUTING,

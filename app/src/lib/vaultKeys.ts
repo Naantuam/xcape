@@ -1,15 +1,20 @@
 // Wrapped-key envelope — the local half of the zero-knowledge design.
 //
-// A random MASTER KEY encrypts the redaction map (and later conversations) at
-// rest. The master key is itself wrapped two ways:
+// Each workspace has a random MASTER KEY that encrypts its map, conversations,
+// prefs and commitments at rest. It is wrapped two ways:
 //   1. by a DEVICE KEY — random, stored on this machine (localStorage for now;
-//      OS keychain later). Lets the known device open the vault with no prompt.
-//   2. by the user's PASSPHRASE — the recovery factor. On a new device you enter
-//      it and the same master key comes back.
+//      OS keychain later). Lets this computer open the workspace with no prompt.
+//   2. by the ACCOUNT KEY — one random key per user, shared by all their
+//      workspaces. Workspaces never ask for a passphrase.
 //
-// The ciphertext the (future) VPS will sync is wrapped by the passphrase only,
-// so the server never holds the master key, the device key, or any plaintext —
-// zero-knowledge. Nothing here talks to a server yet; it is all local.
+// The passphrase belongs to the ACCOUNT (set once, in settings): it wraps the
+// account key, and that wrapped copy is also stored in each workspace so the
+// passphrase alone opens any of them on a new computer. The (future) VPS only
+// ever holds passphrase-wrapped keys — zero-knowledge. Nothing here talks to a
+// server yet; it is all local.
+//
+// Older workspaces (v1) were wrapped by their own passphrase and still open
+// with it.
 //
 // Crypto primitives come from the engine (AES-256-GCM, PBKDF2-600k).
 
@@ -35,18 +40,26 @@ const CONVOS_PATH = '.xcape/conversations.enc'
 const PREFS_PATH = '.xcape/prefs.enc' // privacy tags + redaction settings
 const COMMITMENTS_PATH = '.xcape/commitments.enc' // accountability memory (redacted text only)
 const DEVICE_KEY_LS = 'xcape.deviceKey.v1'
+const ACCOUNT_LS = 'xcape.account.v1'
 
 type KeysFile = {
-  v: 1
-  /** master key wrapped by the passphrase (the recovery + future-sync copy). */
-  mkByPass: string
+  v: 1 | 2
+  /** v1: master key wrapped by this workspace's own passphrase. */
+  mkByPass?: string
+  /** v2: master key wrapped by the account key. */
+  mkByAccount?: string
+  /** v2: the account key wrapped by the account passphrase (recovery copy), once one is set. */
+  akByPass?: string
   /** master key wrapped by each registered device's key, keyed by deviceId. */
   mkByDevice: Record<string, string>
 }
 
+/** The account key on this computer: wrapped by the device key, and by the passphrase once set. */
+type Account = { byDevice: string; byPass?: string }
+
 type DeviceKey = { deviceId: string; key: string }
 
-export type VaultStatus = 'absent' | 'device-ready' | 'needs-passphrase' | 'corrupt'
+export type VaultStatus = 'absent' | 'device-ready' | 'account-ready' | 'needs-passphrase' | 'corrupt'
 
 function randomKeyString(): string {
   const b = crypto.getRandomValues(new Uint8Array(32))
@@ -78,6 +91,64 @@ function deviceKeyForThisComputer(): DeviceKey {
   return fresh
 }
 
+function getAccount(): Account | null {
+  try {
+    const raw = localStorage.getItem(ACCOUNT_LS)
+    return raw ? (JSON.parse(raw) as Account) : null
+  } catch {
+    return null
+  }
+}
+
+function setAccount(a: Account): void {
+  localStorage.setItem(ACCOUNT_LS, JSON.stringify(a))
+}
+
+/** The account key, or null if this computer has none yet (or it can't be opened). */
+async function accountKey(): Promise<string | null> {
+  const a = getAccount()
+  const dk = getDeviceKey()
+  if (!a || !dk) return null
+  try {
+    return await decryptKeyed<string>(a.byDevice, dk.key)
+  } catch {
+    return null
+  }
+}
+
+async function ensureAccountKey(): Promise<string> {
+  const existing = await accountKey()
+  if (existing) return existing
+  if (getAccount()) throw new Error('This computer’s account key can’t be opened.') // never replace it silently
+  const ak = randomKeyString()
+  setAccount({ byDevice: await encryptJSONWithKey(ak, deviceKeyForThisComputer().key) })
+  return ak
+}
+
+/** Whether the account has a recovery passphrase yet. */
+export function accountHasPassphrase(): boolean {
+  return !!getAccount()?.byPass
+}
+
+/**
+ * Set (or change) the account passphrase. It wraps the account key; the open
+ * workspace gets the new recovery copy now, the others the next time they open.
+ */
+export async function setAccountPassphrase(passphrase: string): Promise<void> {
+  const ak = await ensureAccountKey()
+  const a = getAccount()!
+  setAccount({ ...a, byPass: await encryptJSON(ak, passphrase) })
+  await syncRecoveryCopy()
+}
+
+/** Keep this workspace's copy of the passphrase-wrapped account key current. */
+export async function syncRecoveryCopy(): Promise<void> {
+  const byPass = getAccount()?.byPass
+  const keys = await readKeys().catch(() => null)
+  if (!byPass || !keys || !keys.mkByAccount || keys.akByPass === byPass) return
+  await writeKeys({ ...keys, akByPass: byPass })
+}
+
 /** Thrown when keys.json exists but can't be used — never treat that as "no vault". */
 export class CorruptVaultError extends Error {}
 
@@ -93,7 +164,12 @@ async function readKeys(): Promise<KeysFile | null> {
   } catch {
     throw new CorruptVaultError('keys.json is not valid JSON')
   }
-  if (!k || typeof k.mkByPass !== 'string' || typeof k.mkByDevice !== 'object' || k.mkByDevice === null) {
+  if (
+    !k ||
+    (typeof k.mkByPass !== 'string' && typeof k.mkByAccount !== 'string') ||
+    typeof k.mkByDevice !== 'object' ||
+    k.mkByDevice === null
+  ) {
     throw new CorruptVaultError('keys.json is missing required fields')
   }
   return k
@@ -114,22 +190,46 @@ export async function vaultStatus(): Promise<VaultStatus> {
   if (!keys) return 'absent'
   const dk = getDeviceKey()
   if (dk && keys.mkByDevice[dk.deviceId]) return 'device-ready'
+  if (keys.mkByAccount && (await accountKey())) return 'account-ready'
   return 'needs-passphrase'
 }
 
-/** First run: create a fresh vault protected by `passphrase`. Returns the master key. */
-export async function createVault(passphrase: string): Promise<string> {
+/** New workspace: a fresh master key, wrapped by this computer and the account — no prompt. */
+export async function createVault(): Promise<string> {
   // Defence in depth: never overwrite an existing keys file, readable or not.
   if (await store.read(KEYS_PATH)) throw new Error('A vault already exists here — refusing to overwrite its keys.')
   const masterKey = randomKeyString()
+  const ak = await ensureAccountKey()
   const { deviceId, key: deviceKey } = deviceKeyForThisComputer()
+  const byPass = getAccount()?.byPass
   const keys: KeysFile = {
-    v: 1,
-    mkByPass: await encryptJSON(masterKey, passphrase), // passphrase → PBKDF2 (correct)
+    v: 2,
+    mkByAccount: await encryptJSONWithKey(masterKey, ak),
+    ...(byPass ? { akByPass: byPass } : {}),
     mkByDevice: { [deviceId]: await encryptJSONWithKey(masterKey, deviceKey) }, // random key → raw
   }
   await writeKeys(keys)
   return masterKey
+}
+
+/** This computer has the account key but isn't registered on the workspace yet. */
+export async function unlockWithAccount(): Promise<string | null> {
+  const keys = await readKeys().catch(() => null)
+  const ak = await accountKey()
+  if (!keys?.mkByAccount || !ak) return null
+  try {
+    const masterKey = await decryptKeyed<string>(keys.mkByAccount, ak)
+    await registerDevice(keys, masterKey)
+    return masterKey
+  } catch {
+    return null
+  }
+}
+
+async function registerDevice(keys: KeysFile, masterKey: string): Promise<void> {
+  const { deviceId, key: deviceKey } = deviceKeyForThisComputer()
+  keys.mkByDevice[deviceId] = await encryptJSONWithKey(masterKey, deviceKey)
+  await writeKeys(keys)
 }
 
 /** Frictionless open on a known device. Returns the master key, or null if this device isn't registered / the wrap is stale. */
@@ -146,14 +246,25 @@ export async function unlockWithDevice(): Promise<string | null> {
   }
 }
 
-/** Recovery / new device: unwrap with the passphrase, then register this device so next launch is frictionless. Throws on a wrong passphrase. */
+/**
+ * New computer: the account passphrase (or, for an older workspace, its own
+ * passphrase) opens it, and this computer is registered so it never asks
+ * again. Throws on a wrong passphrase.
+ */
 export async function unlockWithPassphrase(passphrase: string): Promise<string> {
   const keys = await readKeys()
   if (!keys) throw new Error('No vault to unlock.')
-  const masterKey = await decryptJSON<string>(keys.mkByPass, passphrase) // passphrase → PBKDF2; throws if wrong
-  const { deviceId, key: deviceKey } = deviceKeyForThisComputer()
-  keys.mkByDevice[deviceId] = await encryptJSONWithKey(masterKey, deviceKey)
-  await writeKeys(keys)
+  let masterKey: string
+  if (keys.mkByAccount) {
+    if (!keys.akByPass) throw new Error('No account passphrase was set when this workspace was last used.')
+    const ak = await decryptJSON<string>(keys.akByPass, passphrase) // PBKDF2; throws if wrong
+    masterKey = await decryptKeyed<string>(keys.mkByAccount, ak)
+    // Adopt the account on this computer if it doesn't have one yet.
+    if (!getAccount()) setAccount({ byDevice: await encryptJSONWithKey(ak, deviceKeyForThisComputer().key), byPass: keys.akByPass })
+  } else {
+    masterKey = await decryptJSON<string>(keys.mkByPass!, passphrase) // v1: the workspace's own passphrase
+  }
+  await registerDevice(keys, masterKey)
   return masterKey
 }
 

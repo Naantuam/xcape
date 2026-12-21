@@ -9,7 +9,7 @@ import { loadAiConfig, saveAiConfig, DEFAULT_MODEL, MODEL_CHOICES } from './lib/
 import { AiSettings } from './components/AiSettings.tsx'
 import { store } from './lib/store.ts'
 import type { Workspace } from './lib/workspaces.ts'
-import { workspacePrompt, actionPrompt, planNote, ACTIONS } from './lib/purpose.ts'
+import { workspacePrompt, actionParts, joinParts, planNote, ACTIONS } from './lib/purpose.ts'
 import type { Goal, AiAction } from './lib/purpose.ts'
 import { GoalDialog } from './components/GoalDialog.tsx'
 import { CaptureDialog } from './components/CaptureDialog.tsx'
@@ -24,6 +24,9 @@ import {
   createVault,
   unlockWithDevice,
   unlockWithPassphrase,
+  unlockWithAccount,
+  syncRecoveryCopy,
+  accountHasPassphrase,
   saveMap,
   loadMap,
   saveConversations,
@@ -62,6 +65,11 @@ import { SettingsPanel } from './components/SettingsPanel.tsx'
 import { TagManager } from './components/TagManager.tsx'
 import type { UserTag } from './components/TagManager.tsx'
 import { PreviewDialog } from './components/PreviewDialog.tsx'
+import { IdeaOverlay } from './components/IdeaOverlay.tsx'
+import { recentTurns, noteText, notePrompt } from './lib/chatContext.ts'
+import type { Turn } from './lib/model.ts'
+import { AccountPassphrase } from './components/AccountPassphrase.tsx'
+import { titleFromIdea, titleFromReply } from './lib/idea.ts'
 
 const MODES: { id: Mode; label: string; hint: string }[] = [
   { id: 'general', label: 'Standard', hint: 'Sensible defaults for everyday drafting' },
@@ -120,13 +128,26 @@ const ECHO = new OfflineEchoAdapter()
 
 // The passphrase is the recovery factor and (once sync exists) the only thing
 // guarding the server-side ciphertext against an offline guess. Require length.
-const MIN_PASSPHRASE = 10
 
 export default function App({ workspace, onClose }: { workspace: Workspace; onClose: () => void }) {
   // --- notes ---
   const [paths, setPaths] = useState<string[]>([])
   const [folders, setFolders] = useState<string[]>([])
   const [activePath, setActivePath] = useState<string | null>(null)
+  // Idea-first overlay (req #14): opens by itself in a new, empty workspace.
+  const [ideaOpen, setIdeaOpen] = useState(false)
+  // A note started from an idea gets its title from the AI's first reply (like a
+  // chat tab name). Holds that note's path until then; any manual rename wins.
+  const autoTitlePath = useRef<string | null>(null)
+  // A brand-new workspace opens on the idea screen, before the passphrase. The
+  // idea waits here until the workspace is protected, then becomes its goal
+  // and its first note.
+  const firstIdea = useRef<string | null>(null)
+  // The open note right now (a reply can land after the user switched notes).
+  const activeRef = useRef<string | null>(null)
+  useEffect(() => {
+    activeRef.current = activePath
+  }, [activePath])
   const [content, setContent] = useState('')
   const [dialog, setDialog] = useState<Dialog | null>(null)
   const [dialogValue, setDialogValue] = useState('')
@@ -146,6 +167,8 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
   const [draft, setDraft] = useState('')
   const [pendingDraft, setPendingDraft] = useState('') // what the current preview-gate is about to send
   const [pendingLabel, setPendingLabel] = useState('') // set when a job button (not typing) started it
+  // Xcape's own instruction for a job button: sent, but shown behind "Show everything" in the review screen.
+  const [pendingInstruction, setPendingInstruction] = useState('')
   const [centerView, setCenterView] = useState<'today' | 'write' | 'markdown'>('write')
 
   // --- daily-driver home + capture + search (req #4, #3) ---
@@ -173,6 +196,10 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
   const [editingGoal, setEditingGoal] = useState(false)
   // The goal as the AI will see it for the request under review (redacted), or null.
   const [pendingGoal, setPendingGoal] = useState<string | null>(null)
+  // Context for typed messages (like an IDE's current file + chat history), redacted.
+  const [noteAttached, setNoteAttached] = useState(true)
+  const [pendingNote, setPendingNote] = useState<{ name: string; text: string } | null>(null)
+  const [pendingHistory, setPendingHistory] = useState<Turn[]>([])
 
   // --- identity for shares (req #11): saved encrypted, used only when ticked ---
   const [identity, setIdentity] = useState<Identity>({ name: '', company: '' })
@@ -183,7 +210,7 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
 
   // --- vault keys (encrypted-at-rest map) ---
   const [masterKey, setMasterKey] = useState<string | null>(null)
-  const [vaultGate, setVaultGate] = useState<'none' | 'setup' | 'unlock' | 'corrupt'>('none')
+  const [vaultGate, setVaultGate] = useState<'none' | 'unlock' | 'corrupt' | 'error'>('none')
   const [gatePass, setGatePass] = useState('')
   const [gateError, setGateError] = useState('')
   const [gateBusy, setGateBusy] = useState(false)
@@ -255,6 +282,7 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
   useEffect(() => {
     void (async () => {
       const list = await refresh()
+      if (!list.length) setIdeaOpen(true)
       const resume = recent.find((p) => list.includes(p)) ?? list[0]
       if (resume) {
         setActivePath(resume)
@@ -273,16 +301,36 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
   // device, else prompt (setup on first run, passphrase on a new device).
   useEffect(() => {
     void (async () => {
-      const status = await vaultStatus()
-      if (status === 'device-ready') {
-        const mk = await unlockWithDevice()
-        if (mk) {
-          await applyMasterKey(mk)
-          return
-        }
-        setVaultGate('unlock') // device wrap stale → fall back to passphrase
-      } else if (status === 'absent') {
-        setVaultGate('setup')
+      let status
+      try {
+        status = await vaultStatus()
+      } catch (e) {
+        // Never leave the user on a blank workspace with no question and no
+        // explanation (e.g. the folder became unreadable).
+        setGateError(e instanceof Error ? e.message : String(e))
+        setVaultGate('error')
+        return
+      }
+      // Workspaces open without a prompt; the account passphrase is only asked
+      // on a computer that has never opened this workspace or the account.
+      const mk =
+        status === 'device-ready'
+          ? await unlockWithDevice()
+          : status === 'account-ready'
+            ? await unlockWithAccount()
+            : status === 'absent'
+              ? await createVault().catch((e: unknown) => {
+                  setGateError(e instanceof Error ? e.message : String(e))
+                  return null
+                })
+              : null
+      if (mk) {
+        await applyMasterKey(mk)
+        void syncRecoveryCopy().catch(() => {})
+        return
+      }
+      if (status === 'absent') {
+        setVaultGate('error')
       } else if (status === 'corrupt') {
         setVaultGate('corrupt') // never offer setup over damaged keys — that would destroy the vault
       } else {
@@ -406,19 +454,15 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
     if (!gatePass.trim()) return
     // Count only meaningful characters — "a" + nine spaces must not pass.
     // Count only real characters: spaces anywhere don't add strength.
-    if (vaultGate === 'setup' && gatePass.replace(/\s/g, '').length < MIN_PASSPHRASE) {
-      setGateError(`Use at least ${MIN_PASSPHRASE} characters, not counting spaces — this is your only recovery key and can be attacked offline.`)
-      return
-    }
     setGateBusy(true)
     setGateError('')
     try {
-      const mk = vaultGate === 'setup' ? await createVault(gatePass) : await unlockWithPassphrase(gatePass)
+      const mk = await unlockWithPassphrase(gatePass)
       await applyMasterKey(mk)
       setVaultGate('none')
       setGatePass('')
     } catch {
-      setGateError(vaultGate === 'unlock' ? 'Wrong passphrase — try again.' : 'Could not create the vault.')
+      setGateError('Wrong passphrase — try again.')
     } finally {
       setGateBusy(false)
     }
@@ -522,10 +566,7 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
   // --- Today (req #4) ---
   async function newIdea() {
     await flush()
-    setActivePath(null) // the AI pane shows "What's the idea?"
-    setContent('')
-    setCenterView('write')
-    convoPanel.current?.expand()
+    setIdeaOpen(true) // centered overlay; the current note stays open behind it
   }
 
   function checkInFromToday() {
@@ -578,6 +619,7 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
           }
         } else {
           if (activePath === dialog.path) await flush()
+          if (autoTitlePath.current === from) autoTitlePath.current = null // the user named it
           await store.rename(from, to)
           setMessages((m) => moveThreads(m, from, to, false))
           setCommitments((c) => moveCommitments(c, from, to, false))
@@ -672,9 +714,10 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
   // Sending a chat message: redact the draft, show the preview gate. On approve,
   // the guarded reply becomes an assistant message (never auto-written to the doc).
   // `path` is passed when a note was just opened and state hasn't caught up yet.
-  function review(text = draft, label = '', path = activePath) {
+  function review(text = draft, label = '', path = activePath, instruction = '') {
     if (!path || !text.trim()) return
     setPendingLabel(label)
+    setPendingInstruction(instruction)
     const engine = getEngine()
     engine.settings = settings
     const p = engine.prepareForSend(text, { userTags: tags })
@@ -685,13 +728,49 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
     if (g && g.blocked) showFlash('Your goal couldn’t be redacted, so it won’t be sent this time')
     setPendingGoal(goalOut)
     setPendingDraft(text)
+
+    // A typed message (not a job button, which already carries the note) also
+    // takes the open note — if its chip is on — and the recent conversation.
+    // Each piece goes through the same wall; a piece that can't be redacted is
+    // left out, never sent raw.
+    const typed = !instruction && !label
+    let noteOut: { name: string; text: string } | null = null
+    let n: typeof p | null = null
+    const raw = typed && noteAttached && path === activePath ? noteText(content) : ''
+    if (raw) {
+      n = engine.prepareForSend(raw, { userTags: tags })
+      if (n.blocked || n.redacted == null) {
+        n = null
+        showFlash('This note couldn’t be redacted, so it won’t be sent this time')
+      } else noteOut = { name: stripMd(baseName(path)), text: n.redacted }
+    }
+    const hist: Turn[] = []
+    const histParts: (typeof p)[] = []
+    let droppedTurn = false
+    if (typed) {
+      for (const t of recentTurns(messages[path] ?? [])) {
+        const h = engine.prepareForSend(t.content, { userTags: tags })
+        if (h.blocked || h.redacted == null) droppedTurn = true
+        else {
+          hist.push({ role: t.role, content: h.redacted })
+          histParts.push(h)
+        }
+      }
+    }
+    if (droppedTurn) showFlash('An earlier message couldn’t be redacted, so it was left out')
+    setPendingNote(noteOut)
+    setPendingHistory(hist)
+
+    const extra = [...(g && goalOut != null ? [g] : []), ...(n ? [n] : []), ...histParts]
     setPreview(
-      g && goalOut != null
+      extra.length
         ? {
             ...p,
-            needsApproval: p.needsApproval || g.needsApproval,
-            warnings: [...p.warnings, ...g.warnings],
-            placeholders: [...new Set([...p.placeholders, ...g.placeholders])],
+            needsApproval: p.needsApproval || extra.some((x) => x.needsApproval),
+            warnings: [...p.warnings, ...extra.flatMap((x) => x.warnings)],
+            // The note's hidden values are listed too; earlier messages were reviewed when first sent.
+            detections: [...p.detections, ...(n ? n.detections : [])],
+            placeholders: [...new Set([...p.placeholders, ...extra.flatMap((x) => x.placeholders)])],
           }
         : p,
     )
@@ -701,10 +780,12 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
   // Job buttons: the selection if there is one, else the whole note.
   function runAction(action: AiAction, source?: string, path = activePath) {
     if (!path || busy) return
-    const text = actionPrompt(action, action === 'checkin' ? '' : (source ?? (selection || content)))
+    const parts = actionParts(action, source ?? (selection || content), goal?.text ?? '')
+    const text = joinParts(parts)
     const { label } = ACTIONS.find((a) => a.id === action)!
-    const scope = action === 'checkin' ? '' : source === undefined && selection ? ' · selection' : ' · whole note'
-    review(text, label + scope, path) // leaves whatever the user was typing untouched
+    const scope =
+      action === 'checkin' ? '' : !parts.content ? ' · from your goal' : source === undefined && selection ? ' · selection' : source === undefined ? ' · whole note' : ''
+    review(text, label + scope, path, parts.instruction) // leaves whatever the user was typing untouched
   }
 
   // --- goal ---
@@ -740,6 +821,7 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
       setCommitments((all) => all.map((c) => (c.id === existing.id ? { ...c, text: red.redacted ?? c.text, due: '', updatedAt: now } : c)))
     }
     const first = !goal
+    if (first) setIdeaOpen(false) // the goal's Plan note is the first note — don't ask for an idea too
     setGoal({ text: next.text, due: next.due, commitmentId })
     setEditingGoal(false)
     if (first) void startPlan({ text: next.text, due: next.due })
@@ -765,9 +847,8 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
   async function startFromIdea(idea: string) {
     const text = idea.trim()
     if (!text) return
-    // eslint-disable-next-line no-control-regex
-    const words = text.replace(/[\\/:*?"<>|#\u0000-\u001f]/g, ' ').split(/\s+/).filter(Boolean)
-    const stem = (words.slice(0, 6).join(' ') || 'Idea').replace(/^\.+/, '')
+    setIdeaOpen(false)
+    const stem = titleFromIdea(text) || 'Idea' // provisional; the AI's first reply names it
     let path = `${stem}.md`
     for (let n = 2; paths.includes(path); n++) path = `${stem} ${n}.md`
     try {
@@ -776,7 +857,10 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
       await store.create(path, body)
       await refresh()
       await openNote(path)
-      runAction('plan', body, path)
+      setCenterView('write')
+      convoPanel.current?.expand() // the idea continues in the AI pane
+      autoTitlePath.current = path
+      runAction('plan', text, path) // the idea itself (the heading would only repeat it)
     } catch (e) {
       showFlash(`Couldn't create the note: ${e instanceof Error ? e.message : String(e)}`)
     }
@@ -808,10 +892,16 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
     const project = projectOf(key)
     const open = openFor(commitments, project)
     const allow = new Set([...preview.placeholders, ...open.flatMap((c) => placeholdersIn(c.text))])
-    const context = workspacePrompt(pendingGoal, goal?.due ?? '') + accountabilityPrompt(open, aiConfig.tone)
+    const context =
+      workspacePrompt(pendingGoal, goal?.due ?? '') +
+      accountabilityPrompt(open, aiConfig.tone) +
+      (pendingNote ? notePrompt(pendingNote.name, pendingNote.text) : '')
+    const history = pendingHistory
     setPendingGoal(null)
+    setPendingNote(null)
+    setPendingHistory([])
     try {
-      const reply = await adapter.send(preview.redacted, context)
+      const reply = await adapter.send(preview.redacted, context, history)
       const parsed = parseReply(reply.text, allow, new Set(open.map((c) => c.id)))
       const { check, rehydrated } = getEngine().rehydrateReplyGuarded(parsed.body, allow)
       const { next, summary } = applyUpdate(commitments, parsed, { project, note: key })
@@ -824,12 +914,55 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
         memo: { ...summary, ignored: parsed.rejected },
       }
       setMessages((m) => ({ ...m, [key]: [...(m[key] ?? []), asstMsg] }))
+      if (autoTitlePath.current === key) {
+        autoTitlePath.current = null // one shot, whatever happens
+        const t = titleFromReply(rehydrated)
+        if (t) await applyAutoTitle(key, t)
+      }
     } catch (e) {
       const detail = e instanceof Error ? e.message : String(e)
       const errMsg: ChatMessage = { id: base + 1, role: 'assistant', text: `⚠️ Couldn't reach the model.\n\n${detail}` }
       setMessages((m) => ({ ...m, [key]: [...(m[key] ?? []), errMsg] }))
     } finally {
       setBusy(false)
+    }
+  }
+
+  // The idea typed before the passphrase: once the workspace is unlocked and
+  // has its goal, turn it into the first note (review gate opens as usual).
+  useEffect(() => {
+    if (!masterKey || !goal || !firstIdea.current) return
+    const idea = firstIdea.current
+    firstIdea.current = null
+    void startFromIdea(idea)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [masterKey, goal])
+
+  // Rename an idea note to the AI's title: file name + its H1 (only if the H1 is
+  // still the provisional one, so nothing the user typed is overwritten).
+  async function applyAutoTitle(from: string, title: string) {
+    const dir = parentOf(from)
+    const oldStem = stripMd(baseName(from))
+    if (title === oldStem) return
+    let to = joinPath(dir, `${title}.md`)
+    const list = await store.list()
+    if (!list.includes(from)) return // renamed or deleted meanwhile
+    for (let n = 2; list.includes(to); n++) to = joinPath(dir, `${title} ${n}.md`)
+    try {
+      const wasOpen = activeRef.current === from
+      if (wasOpen) await flush()
+      const body = await store.read(from)
+      const firstLine = `# ${oldStem}`
+      const next = body.startsWith(firstLine + '\n') ? `# ${title}` + body.slice(firstLine.length) : body
+      if (next !== body) await store.write(from, next)
+      await store.rename(from, to)
+      setMessages((m) => moveThreads(m, from, to, false))
+      setCommitments((c) => moveCommitments(c, from, to, false))
+      await refresh()
+      // Reopen under the new name if it's still the open note (reloads the new H1).
+      if (wasOpen && activeRef.current === from) await openNote(to)
+    } catch {
+      /* keep the provisional title */
     }
   }
 
@@ -1124,6 +1257,8 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
                   onCapture={() => void openCapture()}
                   onCheckIn={checkInFromToday}
                   onNewIdea={() => void newIdea()}
+                  // Recovery reminder for users; never shown while building (dev builds).
+                  onSetPassphrase={import.meta.env.PROD && !accountHasPassphrase() ? () => setShowPrivacy(true) : undefined}
                 />
               ) : !activePath ? (
                 <div className="flex h-full items-center justify-center p-6 text-center text-sm text-faint">
@@ -1162,11 +1297,13 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
             onInsert={insertIntoNote}
             busy={busy}
             disabled={!activePath}
-            onNewNote={() => startDialog({ kind: 'new-file', base: '' })}
-            onStartIdea={(idea) => void startFromIdea(idea)}
+            onNewNote={() => setIdeaOpen(true)}
             readImage={readImageText}
             transcribe={transcribe}
             record={startRecording}
+            noteName={activePath ? stripMd(baseName(activePath)) : null}
+            noteAttached={noteAttached}
+            onToggleNote={() => setNoteAttached((v) => !v)}
             providers={providers}
             activeProvider={activeProvider}
             onProvider={pickProvider}
@@ -1198,6 +1335,27 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
           document.body,
         )}
 
+      {/* Idea first: an empty, brand-new workspace opens here; the idea becomes
+          its goal and first note. Later it opens from New idea / + Start a note. */}
+      {ideaOpen && masterKey && vaultGate === 'none' && !preview && (
+        <IdeaOverlay
+          onStart={(idea) => {
+            if (!goal) {
+              // Brand-new workspace: the idea is its goal too — no second question.
+              firstIdea.current = idea
+              setGoal({ text: idea, due: '' }) // the effect below starts the note once the goal is in place
+              setIdeaOpen(false)
+            } else void startFromIdea(idea)
+          }}
+          onBlank={() => {
+            setIdeaOpen(false)
+            // Brand-new workspace: the goal question comes next (it opens a Plan note).
+            if (goal) startDialog({ kind: 'new-file', base: '' })
+          }}
+          onClose={() => setIdeaOpen(false)}
+        />
+      )}
+
       {/* send chokepoint */}
       {preview && (
         <PreviewDialog
@@ -1207,10 +1365,16 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
           onCancel={() => {
             setPreview(null)
             setPendingGoal(null)
+            setPendingNote(null)
+            setPendingHistory([])
           }}
           onConfirm={confirmSend}
           memory={activePath ? openFor(commitments, projectOf(activePath)).map((c) => c.text + (c.due ? ` (due ${c.due})` : '')) : []}
           goal={pendingGoal}
+          label={pendingLabel}
+          instruction={pendingInstruction}
+          note={pendingNote}
+          history={pendingHistory}
         />
       )}
 
@@ -1270,6 +1434,7 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
                 ×
               </button>
             </div>
+            <AccountPassphrase />
             <AiSettings config={aiConfig} onChange={setAiConfig} />
             <SettingsPanel settings={settings} onChange={setSettings} />
             <TagManager tags={tags} onChange={setTags} pendingValue="" onConsumePending={() => {}} />
@@ -1277,25 +1442,25 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
         </div>
       )}
 
-      {/* vault gate — set a passphrase (first run) or unlock (new device) */}
+      {/* vault gate — only on a computer that has never opened this workspace (account passphrase) */}
       {vaultGate !== 'none' && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-void/80 p-4">
           <div className="w-full max-w-md rounded-xl border border-edge bg-panel p-5">
-            <h2 className={`text-base font-semibold ${vaultGate === 'corrupt' ? 'text-danger' : 'text-suit'}`}>
-              {vaultGate === 'setup'
-                ? `Protect “${workspace.name}”`
-                : vaultGate === 'corrupt'
+            <h2 className={`text-base font-semibold ${vaultGate === 'corrupt' || vaultGate === 'error' ? 'text-danger' : 'text-suit'}`}>
+              {vaultGate === 'error'
+                  ? `Can’t open “${workspace.name}”`
+                  : vaultGate === 'corrupt'
                   ? 'This workspace’s keys are damaged'
                   : `Unlock “${workspace.name}”`}
             </h2>
             <p className="mt-1 text-xs text-faint">
-              {vaultGate === 'setup'
-                ? `Choose a passphrase (at least ${MIN_PASSPHRASE} characters, not counting spaces). It locks the private parts of this workspace — the real values Xcape hides from the AI, your AI conversations, your goal and your commitments. On this computer you won’t be asked again. Write it down: it’s the only way to open this workspace on a new device, we never see it, and it can’t be reset.`
-                : vaultGate === 'corrupt'
+              {vaultGate === 'error'
+                  ? `Xcape couldn’t read this workspace’s folder. Nothing was changed. Go back and open it again with Open folder. (${gateError})`
+                  : vaultGate === 'corrupt'
                   ? 'The vault’s key file (.xcape/keys.json) exists but can’t be read. To protect your encrypted map and conversations, Xcape will not create a new vault over it. Restore keys.json from a backup, then restart. Your notes are unaffected.'
-                  : 'Enter this workspace’s passphrase. This computer will then open it without asking next time.'}
+                  : 'This workspace was set up on another computer. Enter your account passphrase (older workspaces: the passphrase you gave this workspace). This computer will open it without asking next time.'}
             </p>
-            {vaultGate !== 'corrupt' && (
+            {vaultGate !== 'corrupt' && vaultGate !== 'error' && (
             <>
             <input
               autoFocus
@@ -1315,7 +1480,7 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
               disabled={!gatePass.trim() || gateBusy}
               className="mt-4 w-full rounded-md bg-brand px-3 py-2 text-sm font-medium text-void hover:bg-brand/90 disabled:cursor-not-allowed disabled:opacity-50"
             >
-              {gateBusy ? 'Working…' : vaultGate === 'setup' ? 'Protect workspace' : 'Unlock'}
+              {gateBusy ? 'Working…' : 'Unlock'}
             </button>
             </>
             )}
@@ -1331,7 +1496,7 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
       )}
 
       {/* the first question in every workspace, then editable from the header */}
-      {masterKey && vaultGate === 'none' && (!goal || editingGoal) && (
+      {masterKey && vaultGate === 'none' && ((!goal && !ideaOpen) || editingGoal) && (
         <GoalDialog
           workspaceName={workspace.name}
           initial={editingGoal ? goal : null}

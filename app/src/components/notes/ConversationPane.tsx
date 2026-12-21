@@ -118,6 +118,9 @@ export function ConversationPane({
   readImage,
   transcribe,
   record,
+  noteName = null,
+  noteAttached = true,
+  onToggleNote,
 }: {
   messages: ChatMessage[]
   draft: string
@@ -147,6 +150,10 @@ export function ConversationPane({
   /** Local speech-to-text (req #2): audio → text on this computer. */
   transcribe?: (audio: Blob) => Promise<string>
   record?: () => Promise<{ stop: () => Promise<Blob> }>
+  /** The open note's name: shown as a chip — it goes with typed messages as context. */
+  noteName?: string | null
+  noteAttached?: boolean
+  onToggleNote?: () => void
 }) {
   const endRef = useRef<HTMLDivElement>(null)
   const [idea, setIdea] = useState('')
@@ -330,7 +337,23 @@ export function ConversationPane({
             </button>
           ))}
         </div>
-        <div className="flex items-end gap-2 rounded-xl border border-edge bg-panel px-3 py-2">
+        <div className="rounded-xl border border-edge bg-panel px-3 py-2">
+          {noteName && onToggleNote && (
+            <div className="mb-1.5 flex">
+              <button
+                onClick={onToggleNote}
+                title={noteAttached ? 'This note goes with your message (redacted, shown in the review). Click to leave it out.' : 'Click to include this note with your message'}
+                className={`flex max-w-full items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] transition ${
+                  noteAttached ? 'border-brand-edge bg-brand-dim text-white' : 'border-edge text-faint line-through'
+                }`}
+              >
+                <span aria-hidden>📄</span>
+                <span className="truncate">{noteName}</span>
+                <span aria-hidden className="ml-0.5 opacity-70">{noteAttached ? '✕' : '+'}</span>
+              </button>
+            </div>
+          )}
+          <div className="flex items-end gap-2">
           <button
             onClick={() => fileRef.current?.click()}
             disabled={!readImage || disabled || busy}
@@ -397,6 +420,7 @@ export function ConversationPane({
           >
             Send
           </button>
+          </div>
         </div>
         {reading && <p className="mt-1 text-xs text-moon">{reading}</p>}
         <div className="mt-1.5 flex items-center justify-between gap-2">

@@ -75,6 +75,7 @@ export function TodayView({
   onCapture,
   onCheckIn,
   onNewIdea,
+  onSetPassphrase,
 }: {
   workspaceName: string
   goal: string | null
@@ -87,6 +88,8 @@ export function TodayView({
   onCapture: () => void
   onCheckIn: () => void
   onNewIdea: () => void
+  /** Set when the account has no recovery passphrase yet (released app only). */
+  onSetPassphrase?: () => void
 }) {
   const overdue = items.filter((i) => i.overdue)
   const soon = items.filter((i) => !i.overdue && i.due && daysLeft(i.due, today) <= 7)
@@ -110,6 +113,17 @@ export function TodayView({
             )}
           </div>
         </header>
+
+        {onSetPassphrase && (
+          <div className="flex items-center justify-between gap-3 rounded-lg border border-brand-edge bg-brand-dim px-4 py-3">
+            <p className="text-sm text-suit">
+              Set your account passphrase so you can open your workspaces on another computer if this one is lost.
+            </p>
+            <button onClick={onSetPassphrase} className="shrink-0 rounded-lg bg-brand px-3 py-1.5 text-sm font-medium text-void hover:bg-brand/90">
+              Set passphrase
+            </button>
+          </div>
+        )}
 
         <div className="flex flex-wrap gap-2">
           <button onClick={onCapture} className="rounded-lg bg-brand px-3 py-1.5 text-sm font-medium text-void hover:bg-brand/90">

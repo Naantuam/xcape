@@ -33,6 +33,19 @@ export function isPlaceholder(v: string): boolean {
   return PLACEHOLDER_EXACT.test(v)
 }
 
+const PLACEHOLDER_ANY = /\{\{[A-Za-z0-9_]+\}\}/g
+/**
+ * A value that is only placeholders plus punctuation (e.g. `{{EMAIL_1_tag}})`
+ * from a Markdown `mailto:` link) holds nothing new to hide: re-redacting it
+ * would wrap a placeholder in another placeholder. Anything else in the value
+ * — letters, digits — means it is NOT placeholder-only, so it still gets
+ * redacted (fail safe).
+ */
+export function isPlaceholderOnly(v: string): boolean {
+  if (!v.includes('{{')) return false
+  return v.replace(PLACEHOLDER_ANY, '').replace(/[\s()[\]<>{}.,;:'"!?`*_~-]/g, '') === ''
+}
+
 function stripQuotes(v: string): string {
   if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
     return v.slice(1, -1)

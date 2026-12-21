@@ -55,29 +55,54 @@ export const ACTIONS: { id: AiAction; label: string; hint: string }[] = [
   { id: 'checkin', label: 'What did I commit to?', hint: 'Check in on your open commitments' },
 ]
 
+/** A job button's message, in two parts: Xcape's instruction and the user's content. */
+export type ActionParts = { instruction: string; content: string }
+
+const norm = (t: string) => t.replace(/\s+/g, ' ').trim().toLowerCase()
+
 /**
- * The message a job button sends. `source` is the selected text, or the whole
- * note when nothing is selected. It still goes through redaction and the review
- * gate like anything typed.
+ * What a job button sends. `source` is the selected text, or the whole note
+ * when nothing is selected. If it only repeats the goal (which already goes
+ * with every request), it isn't sent a second time. The whole message still
+ * goes through redaction and the review gate like anything typed.
  */
-export function actionPrompt(action: AiAction, source: string): string {
-  const text = source.trim()
+export function actionParts(action: AiAction, source: string, goal = ''): ActionParts {
+  let content = action === 'checkin' ? '' : source.trim()
+  if (content && goal && norm(content) === norm(goal)) content = ''
+  const has = !!content
   switch (action) {
     case 'plan':
-      return text
-        ? `Turn this into a step-by-step plan toward the workspace goal. Keep owners and dates where they are given, and mark anything that is missing one:\n\n${text}`
-        : 'Draft a first step-by-step plan toward the workspace goal, with the questions I need to answer to fill it in.'
+      return {
+        instruction: has
+          ? 'Turn this into a step-by-step plan toward the workspace goal. Keep owners and dates where they are given, and mark anything that is missing one:'
+          : 'Draft a first step-by-step plan toward the workspace goal, with the questions I need to answer to fill it in.',
+        content,
+      }
     case 'tasks':
-      return text
-        ? `Turn this into a checklist of concrete tasks (- [ ] items), each small enough to finish in a day:\n\n${text}`
-        : 'List the first concrete tasks (- [ ] items) toward the workspace goal, each small enough to finish in a day.'
+      return {
+        instruction: has
+          ? 'Turn this into a checklist of concrete tasks (- [ ] items), each small enough to finish in a day:'
+          : 'List the first concrete tasks (- [ ] items) toward the workspace goal, each small enough to finish in a day.',
+        content,
+      }
     case 'diagram':
-      return text
-        ? `Draw this as one diagram (a flow, sequence or structure), with a one-line caption:\n\n${text}`
-        : 'Draw the path to the workspace goal as one diagram, with a one-line caption.'
+      return {
+        instruction: has
+          ? 'Draw this as one diagram (a flow, sequence or structure), with a one-line caption:'
+          : 'Draw the path to the workspace goal as one diagram, with a one-line caption.',
+        content,
+      }
     case 'checkin':
-      return 'Check in on my open commitments: what is overdue, what is next, and what should I do today?'
+      return { instruction: 'Check in on my open commitments: what is overdue, what is next, and what should I do today?', content: '' }
   }
+}
+
+/** The full message: instruction, then the content (if any). */
+export const joinParts = ({ instruction, content }: ActionParts): string => (content ? `${instruction}\n\n${content}` : instruction)
+
+/** The message a job button sends, as one string. */
+export function actionPrompt(action: AiAction, source: string, goal = ''): string {
+  return joinParts(actionParts(action, source, goal))
 }
 
 /** The first note of a new workspace: the goal at the top, steps to fill in. */

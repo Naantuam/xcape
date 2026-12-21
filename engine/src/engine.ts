@@ -6,7 +6,7 @@
 // scoped rehydration).
 
 import { RedactionMap } from './map.ts'
-import { DETECTORS, isPlaceholder, residualScan } from './patterns.ts'
+import { DETECTORS, isPlaceholder, isPlaceholderOnly, residualScan } from './patterns.ts'
 import type { Detector } from './patterns.ts'
 import { defaultSettings } from './settings.ts'
 import type { Settings } from './settings.ts'
@@ -118,7 +118,7 @@ export class Engine {
         const offset = args[args.length - 2] as number
         const groups = args.slice(1, args.length - 2) as string[]
         const value = d.pick ? d.pick(m, groups, offset, full, this.settings.mode) : m
-        if (value == null || isPlaceholder(value)) return m
+        if (value == null || isPlaceholder(value) || isPlaceholderOnly(value)) return m
         const ph = this.map.intern(d.type, value, d.cls, 'auto')
         placeholders.add(ph)
         detections.push({ cls: d.cls, type: d.type, placeholder: ph, original: value, source: 'auto', offset })

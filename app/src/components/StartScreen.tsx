@@ -64,7 +64,7 @@ export function StartScreen({ onOpen, notice }: { onOpen: (ws: Workspace) => voi
             className="rounded-xl border border-brand-edge bg-brand-dim px-4 py-3 text-left transition hover:bg-brand-dim/70"
           >
             <div className="text-sm font-semibold text-brand">New workspace</div>
-            <div className="mt-0.5 text-xs text-moon">Start from a goal. {desktop ? 'Pick an empty folder for it.' : ''}</div>
+            <div className="mt-0.5 text-xs text-moon">Start from an idea. {desktop ? 'Pick an empty folder for it.' : ''}</div>
           </button>
           {desktop ? (
             <button

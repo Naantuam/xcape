@@ -56,7 +56,33 @@ async fn pick_workspace_folder(app: tauri::AppHandle, title: String) -> Result<O
     ));
   }
   app.fs_scope().allow_directory(&path, true).map_err(|e| e.to_string())?;
+  allow_xcape_dir(&app, &path)?;
   Ok(Some(path.to_string_lossy().into_owned()))
+}
+
+/// On Unix, Tauri's fs scope never matches dot-folders through a `dir/**`
+/// grant, so a workspace's own `.xcape/` (keys, encrypted map, conversations)
+/// must be allowed by name. Only ever `<workspace>/.xcape` — no other hidden
+/// folder (.git, .ssh, …) becomes reachable.
+fn allow_xcape_dir(app: &tauri::AppHandle, workspace: &std::path::Path) -> Result<(), String> {
+  use tauri_plugin_fs::FsExt;
+  app
+    .fs_scope()
+    .allow_directory(workspace.join(".xcape"), true)
+    .map_err(|e| e.to_string())
+}
+
+/// Reopening a workspace picked earlier (its folder grant was remembered by
+/// persisted-scope, but older grants lack `.xcape`). Only for a folder the user
+/// ALREADY granted — this can't be used to reach anything new.
+#[tauri::command]
+fn allow_workspace_data(app: tauri::AppHandle, path: String) -> Result<(), String> {
+  use tauri_plugin_fs::FsExt;
+  let p = std::path::PathBuf::from(&path);
+  if too_broad(&app, &p) || !app.fs_scope().is_allowed(&p) {
+    return Err("This folder hasn't been opened in Xcape — use Open folder to pick it.".into());
+  }
+  allow_xcape_dir(&app, &p)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -102,7 +128,7 @@ pub fn run() {
       Ok(())
     })
     // register the command so the frontend's invoke("close_splashscreen") resolves
-    .invoke_handler(tauri::generate_handler![close_splashscreen, pick_workspace_folder])
+    .invoke_handler(tauri::generate_handler![close_splashscreen, pick_workspace_folder, allow_workspace_data])
     .run(tauri::generate_context!())
     .expect("error while building tauri application");
 }
