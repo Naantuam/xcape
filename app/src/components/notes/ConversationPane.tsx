@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { GlowIcon } from '../GlowIcon.tsx'
 import type { ReplyIssue } from '@engine'
 import { Preview } from './Preview.tsx'
 import { ModelPicker } from './ModelPicker.tsx'
@@ -178,7 +179,7 @@ export function ConversationPane({
     }
   }
 
-  // 🎤: record from the microphone; with no microphone, pick an audio file
+  // Mic: record from the microphone; with no microphone, pick an audio file
   // (e.g. a voice memo from your phone) instead.
   async function toggleVoice() {
     if (recorder) {
@@ -189,7 +190,7 @@ export function ConversationPane({
     try {
       if (!record || !navigator.mediaDevices?.getUserMedia) throw new Error('no microphone')
       setRecorder(await record())
-      setReading('● Recording — click 🎤 again to stop')
+      setReading('● Recording — click the mic again to stop')
     } catch {
       setReading('No microphone available — pick a recording instead.')
       audioRef.current?.click()
@@ -235,62 +236,65 @@ export function ConversationPane({
       <div className="xc-noscroll absolute inset-0 space-y-3 overflow-y-auto px-4 pt-4" style={{ paddingBottom: composerH + 8 }}>
         {!disabled && checkIn.length > 0 && <CheckIn items={checkIn} onMark={onMark} onNotYet={onNotYet} />}
         {disabled || messages.length === 0 ? (
-          <div className="relative flex min-h-full flex-col items-center justify-center px-6 text-center">
-            {/* Logo slot: the helmet stands in until there's a real logo. */}
-            <div className="xc-float relative mb-3">
-              <Helmet size={76} className="drop-shadow-[0_6px_24px_rgba(91,140,240,0.25)]" />
-            </div>
-            <div className="relative text-3xl font-semibold tracking-tight text-suit">Xcape</div>
-            {goal && (
-              <p className="relative mt-3 max-w-xs text-sm text-moon">
-                Working towards: <span className="text-suit">{goal}</span>
-              </p>
-            )}
-            {disabled && onStartIdea && (
-              <div className="relative mt-4 w-full max-w-sm text-left">
-                <label className="block text-center text-sm text-suit">What’s the idea?</label>
-                <textarea
-                  value={idea}
-                  onChange={(e) => setIdea(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && !e.shiftKey && idea.trim()) {
-                      e.preventDefault()
-                      onStartIdea(idea)
-                      setIdea('')
-                    }
-                  }}
-                  rows={2}
-                  placeholder="e.g. A booking page so clients can pick a meeting slot"
-                  className="mt-2 w-full resize-none rounded-lg border border-edge bg-panel px-3 py-2 text-sm text-suit placeholder:text-faint focus:border-brand-edge focus:outline-none"
-                />
-                <div className="mt-2 flex items-center justify-between">
-                  {onNewNote ? (
-                    <button onClick={onNewNote} className="text-xs text-faint hover:text-suit">
-                      or start a blank note
-                    </button>
-                  ) : (
-                    <span />
-                  )}
-                  <button
-                    onClick={() => {
-                      onStartIdea(idea)
-                      setIdea('')
-                    }}
-                    disabled={!idea.trim()}
-                    className="rounded-md bg-brand px-4 py-1.5 text-sm font-medium text-void transition hover:bg-brand/90 disabled:opacity-40"
-                  >
-                    Start
-                  </button>
-                </div>
-                <p className="mt-2 text-center text-[11px] text-faint">Makes a note around it and asks the AI to plan it. You review before anything is sent.</p>
+          <div className="relative flex min-h-full flex-col items-center px-6 text-center">
+            {/* my-auto centres when there's room; when there isn't, the top stays reachable (justify-center would cut it off). */}
+            <div className="my-auto flex w-full flex-col items-center py-2">
+              {/* Logo slot: the helmet stands in until there's a real logo. Hidden on short screens. */}
+              <div className="xc-float relative mb-3 [@media(max-height:640px)]:hidden">
+                <Helmet size={76} className="drop-shadow-[0_6px_24px_rgba(91,140,240,0.25)]" />
               </div>
-            )}
-            {!disabled && !online && providers.every((p) => p.id === 'echo' || p.disabled) && (
-              <p className="relative mt-2 max-w-xs text-xs text-faint">
-                You're on the <span className="text-moon">offline echo</span>. To use a real model, add your OpenRouter key in{' '}
-                <span className="text-moon">Privacy → AI model</span>.
-              </p>
-            )}
+              <div className="relative text-3xl font-semibold tracking-tight text-suit">Xcape</div>
+              {goal && (
+                <p className="relative mt-3 max-w-xs text-sm text-moon">
+                  Working towards: <span className="text-suit">{goal}</span>
+                </p>
+              )}
+              {disabled && onStartIdea && (
+                <div className="relative mt-4 w-full max-w-sm text-left">
+                  <label className="block text-center text-sm text-suit">What’s the idea?</label>
+                  <textarea
+                    value={idea}
+                    onChange={(e) => setIdea(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !e.shiftKey && idea.trim()) {
+                        e.preventDefault()
+                        onStartIdea(idea)
+                        setIdea('')
+                      }
+                    }}
+                    rows={2}
+                    placeholder="e.g. A booking page so clients can pick a meeting slot"
+                    className="mt-2 w-full resize-none rounded-lg border border-edge bg-panel px-3 py-2 text-sm text-suit placeholder:text-faint focus:border-brand-edge focus:outline-none"
+                  />
+                  <div className="mt-2 flex items-center justify-between">
+                    {onNewNote ? (
+                      <button onClick={onNewNote} className="text-xs text-faint hover:text-suit">
+                        or start a blank note
+                      </button>
+                    ) : (
+                      <span />
+                    )}
+                    <button
+                      onClick={() => {
+                        onStartIdea(idea)
+                        setIdea('')
+                      }}
+                      disabled={!idea.trim()}
+                      className="rounded-md bg-brand px-4 py-1.5 text-sm font-medium text-void transition hover:bg-brand/90 disabled:opacity-40"
+                    >
+                      Start
+                    </button>
+                  </div>
+                  <p className="mt-2 text-center text-[11px] text-faint">Makes a note around it and asks the AI to plan it. You review before anything is sent.</p>
+                </div>
+              )}
+              {!disabled && !online && providers.every((p) => p.id === 'echo' || p.disabled) && (
+                <p className="relative mt-2 max-w-xs text-xs text-faint">
+                  You're on the <span className="text-moon">offline echo</span>. To use a real model, add your OpenRouter key in{' '}
+                  <span className="text-moon">Privacy → AI model</span>.
+                </p>
+              )}
+            </div>
           </div>
         ) : null}
 
@@ -358,9 +362,10 @@ export function ConversationPane({
             onClick={() => fileRef.current?.click()}
             disabled={!readImage || disabled || busy}
             title="Add a screenshot, photo or voice memo — read on this computer; the file never leaves"
-            className="shrink-0 text-white transition hover:text-brand disabled:cursor-not-allowed disabled:opacity-50"
+            aria-label="Attach a screenshot, photo or voice memo"
+            className="mb-1 shrink-0 rounded-md p-1 transition hover:bg-white/5 disabled:cursor-not-allowed disabled:opacity-50"
           >
-            📎
+            <GlowIcon name="paperclip" size={18} />
           </button>
           <input
             ref={fileRef}
@@ -409,9 +414,10 @@ export function ConversationPane({
             onClick={() => void toggleVoice()}
             disabled={!transcribe || disabled || busy}
             title={recorder ? 'Stop and turn it into text' : 'Speak — turned into text on this computer; the audio never leaves'}
-            className={`shrink-0 transition disabled:cursor-not-allowed disabled:opacity-50 ${recorder ? 'animate-pulse text-danger' : 'text-white hover:text-brand'}`}
+            aria-label={recorder ? 'Stop recording' : 'Speak'}
+            className={`mb-1 shrink-0 rounded-md p-1 transition hover:bg-white/5 disabled:cursor-not-allowed disabled:opacity-50 ${recorder ? 'animate-pulse' : ''}`}
           >
-            🎤
+            <GlowIcon name={recorder ? 'stop' : 'mic'} size={18} tone={recorder ? 'danger' : 'brand'} />
           </button>
           <button
             onClick={onSend}

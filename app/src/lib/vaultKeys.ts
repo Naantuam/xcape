@@ -20,6 +20,7 @@
 
 import { encryptJSON, decryptJSON, encryptJSONWithKey, decryptJSONWithKey } from '@engine'
 import { store } from './store.ts'
+import { attachmentPath, ATT_DIR, unusedAttachmentFiles } from './attachments.ts'
 
 // Decrypt a blob wrapped by a random KEY (master key / device key). Dispatches on
 // the blob's kdf: new blobs are raw-key (no PBKDF2); pre-existing ones used
@@ -324,6 +325,52 @@ export async function saveCommitments(json: string, masterKey: string): Promise<
 /** Decrypt the stored accountability memory, or null if none / unreadable. */
 export async function loadCommitments(masterKey: string): Promise<string | null> {
   const blob = await store.read(COMMITMENTS_PATH)
+  if (!blob) return null
+  try {
+    return await decryptKeyed<string>(blob, masterKey)
+  } catch {
+    return null
+  }
+}
+
+/** Store a captured image (a data: URL) encrypted with the workspace master key. */
+export async function saveAttachment(id: string, dataUrl: string, masterKey: string): Promise<void> {
+  await store.write(attachmentPath(id), await encryptJSONWithKey(dataUrl, masterKey))
+}
+
+/**
+ * Delete stored images that no note refers to any more (removed from a note, or
+ * the note was deleted), so "delete" means gone. With `only`, just those ids are
+ * candidates (the images of notes being deleted now; an undo elsewhere can't
+ * need them). If any note can't be read, nothing is deleted. Returns how many
+ * were removed.
+ */
+export async function sweepAttachments(only?: ReadonlySet<string>): Promise<number> {
+  const files = (await store.filesIn(ATT_DIR)).filter((f) => !only || only.has(f.replace(/\.enc$/, '')))
+  if (!files.length) return 0
+  let notes: string[]
+  try {
+    const list = await store.list()
+    if (!store.listWasComplete()) return 0 // a folder couldn't be read: its notes may use these
+    notes = await Promise.all(list.map((p) => store.read(p)))
+  } catch {
+    return 0 // can't be sure what's still used: keep everything
+  }
+  let removed = 0
+  for (const f of unusedAttachmentFiles(files, notes)) {
+    try {
+      await store.remove(`${ATT_DIR}/${f}`)
+      removed++
+    } catch {
+      /* try again next time */
+    }
+  }
+  return removed
+}
+
+/** Decrypt a stored image back to its data: URL, or null if missing / unreadable. */
+export async function loadAttachment(id: string, masterKey: string): Promise<string | null> {
+  const blob = await store.read(attachmentPath(id))
   if (!blob) return null
   try {
     return await decryptKeyed<string>(blob, masterKey)

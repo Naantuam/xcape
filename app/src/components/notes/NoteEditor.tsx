@@ -36,7 +36,7 @@ export function NoteEditor({
       theme={oneDark}
       extensions={[markdown({ base: markdownLanguage, codeLanguages: [] }), chrome, EditorView.lineWrapping]}
       height="100%"
-      style={{ height: '100%', fontSize: '14px' }}
+      style={{ height: '100%', fontSize: '0.875rem' }}
       basicSetup={{ lineNumbers: false, foldGutter: false, highlightActiveLineGutter: false }}
     />
   )

@@ -23,6 +23,10 @@ export interface FileStore {
   renameFolder(from: string, to: string): Promise<void>
   /** Absolute on-disk path (Tauri), or null when there isn't one (web/localStorage). */
   absolutePath(path: string): Promise<string | null>
+  /** Names of the files directly inside `dir` (any type, dot-folders allowed); [] if it doesn't exist. */
+  filesIn(dir: string): Promise<string[]>
+  /** False if the last list() skipped a folder (unreadable or nested too deep). */
+  listWasComplete(): boolean
 }
 
 type Vault = Record<string, string>
@@ -142,12 +146,21 @@ export class TauriFileStore implements FileStore {
     await writeTextFile(this.at(path), content, this.opts)
   }
 
+  private complete = true
+  listWasComplete(): boolean {
+    return this.complete
+  }
+
   private async walk(rel: string, depth: number, files: string[], dirs: string[]): Promise<void> {
-    if (depth > MAX_DEPTH) return
+    if (depth > MAX_DEPTH) {
+      this.complete = false
+      return
+    }
     let entries
     try {
       entries = await readDir(this.at(rel), this.opts)
     } catch {
+      this.complete = false
       return // unreadable subfolder: skip it, don't fail the whole tree
     }
     for (const e of entries) {
@@ -164,6 +177,7 @@ export class TauriFileStore implements FileStore {
   async list(): Promise<string[]> {
     await this.ensureRoot()
     const files: string[] = []
+    this.complete = true
     await this.walk('', 0, files, [])
     return files.sort()
   }
@@ -205,6 +219,13 @@ export class TauriFileStore implements FileStore {
     if (await fsExists(this.at(to), this.opts)) throw new Error(`"${to}" already exists`)
     await this.ensureDir(dirOf(to))
     await fsRename(this.at(from), this.at(to), this.renameOpts)
+  }
+  async filesIn(dir: string): Promise<string[]> {
+    try {
+      return (await readDir(this.at(dir), this.opts)).filter((e) => e.isFile).map((e) => e.name)
+    } catch {
+      return [] // no such folder yet
+    }
   }
   async absolutePath(path: string): Promise<string | null> {
     return this.legacy ? join(await appLocalDataDir(), this.root, path) : join(this.root, path)
@@ -295,6 +316,15 @@ export class LocalFileStore implements FileStore {
     }
     this.persist(v)
     persistFolders(this.foldersKey, [...loadFolders(this.foldersKey).map(map), to])
+  }
+  listWasComplete(): boolean {
+    return true
+  }
+  async filesIn(dir: string): Promise<string[]> {
+    const pre = dir + '/'
+    return Object.keys(this.load())
+      .filter((k) => k.startsWith(pre) && !k.slice(pre.length).includes('/'))
+      .map((k) => k.slice(pre.length))
   }
   async absolutePath(): Promise<string | null> {
     return null

@@ -33,8 +33,8 @@ export function GoalDialog({
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-void/85 p-4 backdrop-blur-sm" onClick={onCancel}>
-      <div className="w-full max-w-lg rounded-2xl border border-edge-strong bg-panel p-6 shadow-2xl" onClick={(e) => e.stopPropagation()}>
+    <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-void/85 p-4 backdrop-blur-sm" onClick={onCancel}>
+      <div className="my-auto w-full max-w-lg rounded-2xl border border-edge-strong bg-panel p-6 shadow-2xl" onClick={(e) => e.stopPropagation()}>
         {!editing && <Helmet size={44} className="mb-3" />}
         <p className="text-xs uppercase tracking-wide text-faint">{workspaceName}</p>
         <h2 className="mt-1 text-xl font-semibold tracking-tight text-suit">

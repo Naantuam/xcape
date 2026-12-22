@@ -9,6 +9,52 @@ import StarterKit from '@tiptap/starter-kit'
 import { TaskList, TaskItem } from '@tiptap/extension-list'
 import { TableKit } from '@tiptap/extension-table'
 import { Markdown } from '@tiptap/markdown'
+import Image from '@tiptap/extension-image'
+import { attachmentId, resolveAttachment } from './attachments.ts'
+
+/**
+ * Images keep their Markdown (`![alt](src)`) so nothing is lost on save.
+ * Shown in the editor only when they're local: an encrypted capture
+ * (`xcape-att:`, decrypted on this computer) or an inline data: image. A remote
+ * image is never loaded automatically (it could leak that you opened the note,
+ * or carry an exfiltration URL) — the CSP blocks it too.
+ */
+const NoteImage = Image.extend({
+  addNodeView() {
+    return ({ node }) => {
+      const dom = document.createElement('figure')
+      dom.className = 'note-image'
+      const src = String(node.attrs.src ?? '')
+      const alt = String(node.attrs.alt ?? '')
+      const id = attachmentId(src)
+      const img = document.createElement('img')
+      img.alt = alt
+      img.draggable = false
+      const caption = (text: string) => {
+        const c = document.createElement('figcaption')
+        c.textContent = text
+        dom.appendChild(c)
+      }
+      if (id) {
+        dom.appendChild(img)
+        void resolveAttachment(id).then((url) => {
+          if (url) img.src = url
+          else {
+            img.remove()
+            caption(`🔒 ${alt || 'Image'} — can't be opened (missing or locked)`)
+          }
+        })
+        if (alt) caption(alt)
+      } else if (src.startsWith('data:image/')) {
+        img.src = src
+        dom.appendChild(img)
+      } else {
+        caption(`🔒 remote image not loaded — ${alt || 'image'}`)
+      }
+      return { dom }
+    }
+  },
+})
 
 /** `codeBlock`: the editor passes its own (with the diagram view); tests use the default. */
 export function baseExtensions(opts: { codeBlock?: AnyExtension } = {}): AnyExtension[] {
@@ -24,6 +70,7 @@ export function baseExtensions(opts: { codeBlock?: AnyExtension } = {}): AnyExte
         defaultProtocol: 'https',
       },
     }),
+    NoteImage.configure({ inline: false, allowBase64: false }),
     TaskList,
     TaskItem.configure({ nested: true }),
     TableKit.configure({ table: { resizable: false } }),

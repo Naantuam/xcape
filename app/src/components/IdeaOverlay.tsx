@@ -37,7 +37,7 @@ export function IdeaOverlay({
 
   return (
     // Full-screen: the whole window becomes deep space, the form floats in it.
-    <div className="fixed inset-0 z-50 flex items-center justify-center overflow-hidden bg-[#03050a] text-suit">
+    <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-[#03050a] text-suit">
       <div
         className="pointer-events-none absolute inset-0"
         style={{
@@ -58,9 +58,9 @@ export function IdeaOverlay({
         </svg>
       </button>
 
-      <div className="relative w-full max-w-2xl px-8">
+      <div className="relative my-auto w-full max-w-2xl px-8 py-6">
         <div className="flex flex-col items-center text-center">
-          <div className="xc-float mb-10">
+          <div className="xc-float mb-10 [@media(max-height:640px)]:mb-4">
             <Helmet size={96} className="drop-shadow-[0_8px_32px_rgba(91,140,240,0.35)]" />
           </div>
           <h2 className="text-4xl font-bold tracking-tight">What’s the idea?</h2>

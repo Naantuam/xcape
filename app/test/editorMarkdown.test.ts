@@ -63,3 +63,11 @@ test('bare emails and URLs are not turned into links; written links are kept', (
   const md = 'Mail jane.doe@example.com or see https://example.com and [the docs](https://example.com/docs).\n'
   assert.equal(roundTrip(md), md)
 })
+
+test('images keep their Markdown on save (captures and others)', () => {
+  const md = '# Notes\n\n![Screenshot 2026-12-22 10:15](xcape-att:a1b2c3d4e5f6a1b2c3)\n\n![logo](https://example.com/x.png)\n'
+  const out = roundTrip(md)
+  assert.match(out, /!\[Screenshot 2026-12-22 10:15\]\(xcape-att:a1b2c3d4e5f6a1b2c3\)/)
+  assert.match(out, /!\[logo\]\(https:\/\/example\.com\/x\.png\)/)
+  assert.equal(roundTrip(out), out)
+})

@@ -1,4 +1,5 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
+import { GlowIcon } from './GlowIcon.tsx'
 import { Helmet, SpaceBackdrop } from './SpaceArt.tsx'
 import { isTauri } from '../lib/store.ts'
 import {
@@ -12,7 +13,16 @@ import {
 import type { Workspace } from '../lib/workspaces.ts'
 
 /** Shown when no workspace is open: recent workspaces, new, open folder. */
-export function StartScreen({ onOpen, notice }: { onOpen: (ws: Workspace) => void; notice?: string }) {
+export function StartScreen({
+  onOpen,
+  notice,
+  back,
+}: {
+  onOpen: (ws: Workspace) => void
+  notice?: string
+  /** The workspace just left: a Back button (and Esc) returns to it. */
+  back?: Workspace | null
+}) {
   const [recent, setRecent] = useState(listWorkspaces)
   const [error, setError] = useState(notice ?? '')
   const [naming, setNaming] = useState(false) // web build: name a new workspace
@@ -43,15 +53,36 @@ export function StartScreen({ onOpen, notice }: { onOpen: (ws: Workspace) => voi
     onOpen(browserWorkspace(n))
   }
 
+  // Esc goes back too, unless the user is typing a new workspace name.
+  useEffect(() => {
+    if (!back || naming) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') void open(back)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  })
+
   function forget(id: string) {
     forgetWorkspace(id)
     setRecent(listWorkspaces())
   }
 
   return (
-    <div className="relative flex h-screen items-center justify-center overflow-hidden p-6">
+    <div className="relative flex h-screen items-start justify-center overflow-y-auto p-6">
       <SpaceBackdrop />
-      <div className="relative w-full max-w-xl">
+      {back && (
+        <button
+          onClick={() => void open(back)}
+          title={`Back to ${back.name} (Esc)`}
+          aria-label={`Back to ${back.name}`}
+          className="absolute left-4 top-4 z-10 flex max-w-[16rem] items-center gap-2 rounded-lg border border-edge bg-panel/80 px-3 py-1.5 text-sm text-moon transition hover:border-brand-edge hover:text-suit"
+        >
+          <GlowIcon name="back" size={16} />
+          <span className="truncate">Back to {back.name}</span>
+        </button>
+      )}
+      <div className="relative my-auto w-full max-w-xl">
         <div className="flex flex-col items-center text-center">
           <Helmet size={84} className="drop-shadow-[0_6px_24px_rgba(91,140,240,0.25)]" />
           <h1 className="mt-3 text-4xl font-semibold tracking-tight text-suit">Xcape</h1>

@@ -15,6 +15,8 @@ export default function Root() {
   const [ready, setReady] = useState(false)
   const [ws, setWs] = useState<Workspace | null>(null)
   const [notice, setNotice] = useState('')
+  // The workspace just left with "Switch workspace": the start screen offers a way back to it.
+  const [previous, setPrevious] = useState<Workspace | null>(null)
 
   // Dismiss the native Tauri splash once mounted (no-op in the web dev build).
   useEffect(() => {
@@ -45,8 +47,10 @@ export default function Root() {
     return (
       <StartScreen
         notice={notice}
+        back={previous}
         onOpen={(w) => {
           setNotice('')
+          setPrevious(null)
           setWs(activateWorkspace(w))
         }}
       />
@@ -56,8 +60,9 @@ export default function Root() {
     <App
       key={ws.id}
       workspace={ws}
-      onClose={() => {
+      onClose={(canReturn) => {
         clearLastWorkspace()
+        setPrevious(canReturn ? ws : null)
         setWs(null)
       }}
     />

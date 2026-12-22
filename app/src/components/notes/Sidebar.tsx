@@ -183,7 +183,7 @@ export function Sidebar({
 
   return (
     <aside className="relative flex h-full min-h-0 flex-col border-r border-edge bg-panel">
-      <div className="flex items-center gap-1 border-b border-edge px-2 py-2">
+      <div className="flex flex-wrap items-center gap-1 border-b border-edge px-2 py-2">
         <span
           className="min-w-0 flex-1 truncate text-xs font-semibold uppercase tracking-wide text-faint"
           title={`New items go in: ${targetLabel}`}

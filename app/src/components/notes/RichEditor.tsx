@@ -128,7 +128,7 @@ function Toolbar({ editor }: { editor: Editor }) {
 
   return (
     <div className="shrink-0 border-b border-edge bg-panel px-3 py-1.5">
-      <div className="flex items-center gap-0.5 overflow-x-auto">
+      <div className="flex flex-wrap items-center gap-0.5">
       <TB on={s.bold} title="Bold (Ctrl+B)" onClick={() => c().toggleBold().run()}>
         <b>B</b>
       </TB>

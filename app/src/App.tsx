@@ -13,6 +13,7 @@ import { workspacePrompt, actionParts, joinParts, planNote, ACTIONS } from './li
 import type { Goal, AiAction } from './lib/purpose.ts'
 import { GoalDialog } from './components/GoalDialog.tsx'
 import { CaptureDialog } from './components/CaptureDialog.tsx'
+import type { CaptureDest, CapturedImage } from './components/CaptureDialog.tsx'
 import { TodayView } from './components/TodayView.tsx'
 import type { TodayItem } from './components/TodayView.tsx'
 import { appendCapture, searchNotes, INBOX } from './lib/capture.ts'
@@ -35,6 +36,9 @@ import {
   loadPrefs,
   saveCommitments,
   loadCommitments,
+  saveAttachment,
+  loadAttachment,
+  sweepAttachments,
 } from './lib/vaultKeys.ts'
 import {
   projectOf,
@@ -67,8 +71,11 @@ import type { UserTag } from './components/TagManager.tsx'
 import { PreviewDialog } from './components/PreviewDialog.tsx'
 import { IdeaOverlay } from './components/IdeaOverlay.tsx'
 import { recentTurns, noteText, notePrompt } from './lib/chatContext.ts'
+import { stripAttachments, setAttachmentResolver, newAttachmentId, attachmentMarkdown, shrinkImage, referencedAttachments } from './lib/attachments.ts'
 import type { Turn } from './lib/model.ts'
 import { AccountPassphrase } from './components/AccountPassphrase.tsx'
+import { ScreenshotSetting } from './components/ScreenshotSetting.tsx'
+import { GlowIcon } from './components/GlowIcon.tsx'
 import { titleFromIdea, titleFromReply } from './lib/idea.ts'
 
 const MODES: { id: Mode; label: string; hint: string }[] = [
@@ -129,7 +136,7 @@ const ECHO = new OfflineEchoAdapter()
 // The passphrase is the recovery factor and (once sync exists) the only thing
 // guarding the server-side ciphertext against an offline guess. Require length.
 
-export default function App({ workspace, onClose }: { workspace: Workspace; onClose: () => void }) {
+export default function App({ workspace, onClose }: { workspace: Workspace; onClose: (canReturn: boolean) => void }) {
   // --- notes ---
   const [paths, setPaths] = useState<string[]>([])
   const [folders, setFolders] = useState<string[]>([])
@@ -281,7 +288,12 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
   // Load the note list on first mount.
   useEffect(() => {
     void (async () => {
-      const list = await refresh()
+      // A very big folder (e.g. one picked with "Use it anyway") takes a while to scan.
+      const slow = window.setTimeout(() => setFlash('Looking for notes in every folder… a big folder can take a while.'), 1500)
+      const list = await refresh().finally(() => {
+        window.clearTimeout(slow)
+        setFlash((f) => (f.startsWith('Looking for notes') ? '' : f))
+      })
       if (!list.length) setIdeaOpen(true)
       const resume = recent.find((p) => list.includes(p)) ?? list[0]
       if (resume) {
@@ -374,8 +386,14 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
         /* ignore corrupt prefs blob */
       }
     }
+    setAttachmentResolver((id) => loadAttachment(id, mk)) // notes can now show their encrypted images
     setMasterKey(mk)
   }
+  useEffect(() => () => setAttachmentResolver(null), []) // forget the key when this workspace closes
+  // Images removed from notes since last time: delete their encrypted files.
+  useEffect(() => {
+    void sweepAttachments()
+  }, [])
 
   // Persist the (possibly newly-interned) map, encrypted. No-op until unlocked.
   function persistMap() {
@@ -530,11 +548,28 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
     setCaptureNotes(await loadAllNotes())
   }
 
-  async function saveCapture(dest: string, text: string) {
+  async function saveCapture(target: CaptureDest, text: string, images: CapturedImage[]) {
     setCaptureNotes(null)
     const d = new Date()
     const stamp = `${today()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
     try {
+      // Images: shrunk, encrypted with this workspace's key, linked from the note.
+      const imageLines: string[] = []
+      if (images.length) {
+        if (!masterKey) throw new Error('this workspace is locked, so images can’t be stored')
+        for (const img of images) {
+          const id = newAttachmentId()
+          await saveAttachment(id, await shrinkImage(img.blob), masterKey)
+          imageLines.push(attachmentMarkdown(id, img.label))
+        }
+      }
+      text = [...imageLines, text.trim()].filter(Boolean).join('\n\n')
+      let dest = target.path
+      if (target.new) {
+        const stem = dest.replace(/\.md$/, '')
+        for (let n = 2; paths.includes(dest); n++) dest = `${stem} ${n}.md`
+        await store.create(dest, `# ${stem}\n`)
+      }
       if (dest === activePath) {
         if (saveTimer.current) {
           clearTimeout(saveTimer.current)
@@ -544,7 +579,7 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
         setContent(next)
         await store.write(dest, next)
       } else {
-        const existing = paths.includes(dest) ? await store.read(dest) : dest === INBOX ? '# Inbox\n' : ''
+        const existing = paths.includes(dest) || target.new ? await store.read(dest) : dest === INBOX ? '# Inbox\n' : ''
         await store.write(dest, appendCapture(existing, text, stamp))
         await refresh()
       }
@@ -657,6 +692,11 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
     } else if (activePath) {
       await flush()
     }
+    // The images these notes hold: once no other note uses them, their files go too.
+    const gone = new Set<string>()
+    for (const p of isFolder ? paths.filter((q) => q.startsWith(path + '/')) : [path]) {
+      for (const id of referencedAttachments(p === activePath ? content : await store.read(p).catch(() => ''))) gone.add(id)
+    }
     try {
       if (isFolder) await store.removeFolder(path)
       else await store.remove(path)
@@ -664,6 +704,7 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
       showFlash(`Delete failed: ${e instanceof Error ? e.message : String(e)}`)
       return
     }
+    if (gone.size) void sweepAttachments(gone)
     setMessages((m) => dropThreads(m, path, isFolder))
     setCommitments((c) => dropCommitments(c, path, isFolder))
     const list = await refresh()
@@ -736,7 +777,7 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
     const typed = !instruction && !label
     let noteOut: { name: string; text: string } | null = null
     let n: typeof p | null = null
-    const raw = typed && noteAttached && path === activePath ? noteText(content) : ''
+    const raw = typed && noteAttached && path === activePath ? noteText(stripAttachments(content)) : ''
     if (raw) {
       n = engine.prepareForSend(raw, { userTags: tags })
       if (n.blocked || n.redacted == null) {
@@ -780,7 +821,7 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
   // Job buttons: the selection if there is one, else the whole note.
   function runAction(action: AiAction, source?: string, path = activePath) {
     if (!path || busy) return
-    const parts = actionParts(action, source ?? (selection || content), goal?.text ?? '')
+    const parts = actionParts(action, stripAttachments(source ?? (selection || content)), goal?.text ?? '') // images never go to the AI
     const text = joinParts(parts)
     const { label } = ACTIONS.find((a) => a.id === action)!
     const scope =
@@ -866,9 +907,11 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
     }
   }
 
-  async function closeWorkspace() {
+  /** canReturn: the start screen offers a Back button to this workspace (not after a failed unlock). */
+  async function closeWorkspace(canReturn = false) {
     await flush()
-    onClose()
+    await sweepAttachments().catch(() => 0) // images removed from notes this session
+    onClose(canReturn)
   }
 
   async function confirmSend() {
@@ -989,7 +1032,7 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
     if (!activePath) return
     const engine = getEngine()
     engine.settings = settings
-    const safe = engine.prepareForSend(content, { userTags: tags })
+    const safe = engine.prepareForSend(stripAttachments(content), { userTags: tags }) // images never go into a shared copy
     persistMap() // labels must stay stable for later exports / sends
     setExportPrep({ safe, hidden: countHidden(safe.redacted ?? '') })
   }
@@ -1003,7 +1046,7 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
       showFlash('Export stopped: a share-safe copy couldn’t be made, so nothing was saved')
       return
     }
-    const text = shareSafe ? labelPlaceholders(safe.redacted!) : content
+    const text = shareSafe ? labelPlaceholders(safe.redacted!) : stripAttachments(content)
     const date = today()
     const footer = exportFooter(shareSafe, hidden, date, identityLine(identity, sig))
     setExportPrep(null)
@@ -1065,21 +1108,21 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
   return (
     <div className="flex h-screen flex-col overflow-hidden">
       {/* header */}
-      <header className="flex shrink-0 items-center gap-4 border-b border-edge px-5 py-3">
+      <header className="flex shrink-0 items-center gap-2 border-b border-edge px-3 py-3 whitespace-nowrap lg:gap-4 lg:px-5">
         <button
           onClick={toggleSidebar}
           title={sidebarOpen ? 'Hide notes' : 'Show notes'}
-          className={`rounded-md border px-2 py-1 text-xs transition ${
+          className={`shrink-0 rounded-md border px-2 py-1 text-xs transition ${
             sidebarOpen ? 'border-edge text-moon hover:text-suit' : 'border-brand-edge bg-brand-dim text-brand'
           }`}
         >
           ☰
         </button>
-        <span className="text-lg font-semibold tracking-tight text-suit">Xcape</span>
+        <span className="shrink-0 text-lg font-semibold tracking-tight text-suit">Xcape</span>
         <button
-          onClick={() => void closeWorkspace()}
+          onClick={() => void closeWorkspace(true)}
           title="Switch workspace"
-          className="flex max-w-[12rem] items-center gap-1 truncate rounded-md border border-edge px-2 py-1 text-xs text-moon transition hover:border-edge-strong hover:text-suit"
+          className="flex min-w-[3.5rem] max-w-[12rem] shrink items-center gap-1 truncate rounded-md border border-edge px-2 py-1 text-xs text-moon transition hover:border-edge-strong hover:text-suit"
         >
           <span className="truncate">{workspace.name}</span>
           <span className="text-faint">⇄</span>
@@ -1087,7 +1130,7 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
         <button
           onClick={() => setCenterView(centerView === 'today' ? 'write' : 'today')}
           title="Today: your goal, what's due, where you left off"
-          className={`rounded-md border px-2 py-1 text-xs transition ${
+          className={`shrink-0 rounded-md border px-2 py-1 text-xs transition ${
             centerView === 'today' ? 'border-brand-edge bg-brand-dim text-brand' : 'border-edge text-white hover:border-edge-strong'
           }`}
         >
@@ -1096,9 +1139,11 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
         <button
           onClick={() => void openCapture()}
           title="Capture a thought or a screenshot — Xcape files it in the right note"
-          className="rounded-md border border-edge px-2 py-1 text-xs text-white transition hover:border-edge-strong"
+          aria-label="Capture"
+          className="flex shrink-0 items-center gap-1.5 rounded-md border border-edge px-2 py-1 text-xs text-white transition hover:border-brand-edge"
         >
-          + Capture
+          <GlowIcon name="camera" size={15} />
+          Capture
         </button>
         {goal && (
           <button
@@ -1112,7 +1157,7 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
           </button>
         )}
 
-        <div className="ml-auto flex items-center gap-1 rounded-lg border border-edge bg-panel p-1">
+        <div className="ml-auto flex shrink-0 items-center gap-1 rounded-lg border border-edge bg-panel p-1">
           {MODES.map((m) => {
             const active = settings.mode === m.id
             return (
@@ -1135,7 +1180,7 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
         </div>
 
         <span
-          className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs ${
+          className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs ${
             'border-brand-edge bg-brand-dim text-brand'
           }`}
           title={adapter.note}
@@ -1145,7 +1190,7 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
         </span>
         <button
           onClick={() => setShowPrivacy(true)}
-          className="rounded-md border border-edge bg-panel px-3 py-1 text-xs font-medium text-moon hover:text-suit"
+          className="shrink-0 rounded-md border border-edge bg-panel px-3 py-1 text-xs font-medium text-moon hover:text-suit"
         >
           Privacy {tags.length > 0 && <span className="text-brand">· {tags.length}</span>}
         </button>
@@ -1212,18 +1257,21 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
                   onClick={openExport}
                   disabled={!activePath}
                   title="Share: copy share-safe text, or save a PDF or Markdown file"
-                  className="rounded-md border border-edge px-2 py-1 text-xs text-moon transition hover:text-suit disabled:opacity-40"
+                  aria-label="Share"
+                  className="rounded-md border border-edge p-1.5 transition hover:border-brand-edge disabled:opacity-40"
                 >
-                  ⇪ Share
+                  <GlowIcon name="share" />
                 </button>
                 <button
                   onClick={toggleConvo}
                   title={convoOpen ? 'Hide AI conversation' : 'Show AI conversation'}
-                  className={`rounded-md border px-2 py-1 text-xs transition ${
-                    convoOpen ? 'border-edge text-moon hover:text-suit' : 'border-brand-edge bg-brand-dim text-brand'
+                  aria-label={convoOpen ? 'Hide AI conversation' : 'Show AI conversation'}
+                  aria-pressed={convoOpen}
+                  className={`rounded-md border p-1.5 transition ${
+                    convoOpen ? 'border-brand-edge bg-brand-dim' : 'border-edge hover:border-brand-edge'
                   }`}
                 >
-                  AI
+                  <GlowIcon name={convoOpen ? 'paneOpen' : 'paneClosed'} glow={convoOpen} />
                 </button>
               </div>
             </div>
@@ -1380,8 +1428,8 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
 
       {/* new-file / new-folder / rename dialog */}
       {dialog && (
-        <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/50 p-4" onClick={() => setDialog(null)}>
-          <div className="w-full max-w-sm rounded-xl border border-edge bg-panel p-4" onClick={(e) => e.stopPropagation()}>
+        <div className="fixed inset-0 z-40 flex items-start justify-center overflow-y-auto bg-black/50 p-4" onClick={() => setDialog(null)}>
+          <div className="my-auto w-full max-w-sm rounded-xl border border-edge bg-panel p-4" onClick={(e) => e.stopPropagation()}>
             <h2 className="mb-2 text-sm font-semibold text-suit">
               {dialog.kind === 'new-file'
                 ? `New note${dialog.base ? ` in ${dialog.base}` : ''}`
@@ -1435,6 +1483,7 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
               </button>
             </div>
             <AccountPassphrase />
+            <ScreenshotSetting />
             <AiSettings config={aiConfig} onChange={setAiConfig} />
             <SettingsPanel settings={settings} onChange={setSettings} />
             <TagManager tags={tags} onChange={setTags} pendingValue="" onConsumePending={() => {}} />
@@ -1444,8 +1493,8 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
 
       {/* vault gate — only on a computer that has never opened this workspace (account passphrase) */}
       {vaultGate !== 'none' && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-void/80 p-4">
-          <div className="w-full max-w-md rounded-xl border border-edge bg-panel p-5">
+        <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-void/80 p-4">
+          <div className="my-auto w-full max-w-md rounded-xl border border-edge bg-panel p-5">
             <h2 className={`text-base font-semibold ${vaultGate === 'corrupt' || vaultGate === 'error' ? 'text-danger' : 'text-suit'}`}>
               {vaultGate === 'error'
                   ? `Can’t open “${workspace.name}”`
@@ -1492,7 +1541,7 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
       )}
 
       {captureNotes && (
-        <CaptureDialog notes={captureNotes} activePath={activePath} readImage={readImageText} onSave={(d, t) => void saveCapture(d, t)} onCancel={() => setCaptureNotes(null)} />
+        <CaptureDialog notes={captureNotes} activePath={activePath} readImage={readImageText} onSave={(d, t, i) => void saveCapture(d, t, i)} onCancel={() => setCaptureNotes(null)} />
       )}
 
       {/* the first question in every workspace, then editable from the header */}

@@ -24,8 +24,10 @@ You write plans, notes and diagrams in plain Markdown files on your own computer
 - **Rust** (stable), via [rustup](https://rustup.rs). This is only needed for the desktop app.
 - **Linux desktop libraries** (Debian, Ubuntu or Kali):
   ```bash
+  sudo apt update
   sudo apt install libwebkit2gtk-4.1-dev build-essential curl wget file \
-    libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+    libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev \
+    libpipewire-0.3-dev libgbm-dev   # screenshots in Capture
   ```
   On macOS or Windows, see the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/).
 

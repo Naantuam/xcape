@@ -46,8 +46,8 @@ export function ExportDialog({
     }`
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm" onClick={onCancel}>
-      <div className="w-full max-w-md rounded-xl border border-edge-strong bg-panel shadow-2xl" onClick={(e) => e.stopPropagation()}>
+    <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/60 p-4 backdrop-blur-sm" onClick={onCancel}>
+      <div className="my-auto w-full max-w-md rounded-xl border border-edge-strong bg-panel shadow-2xl" onClick={(e) => e.stopPropagation()}>
         <header className="flex items-center justify-between border-b border-edge px-5 py-3">
           <h2 className="text-sm font-semibold text-suit">Share “{noteTitle}”</h2>
           <button onClick={onCancel} className="text-faint hover:text-suit" aria-label="close">
