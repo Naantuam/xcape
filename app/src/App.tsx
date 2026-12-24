@@ -9,13 +9,14 @@ import { loadAiConfig, saveAiConfig, DEFAULT_MODEL, MODEL_CHOICES } from './lib/
 import { AiSettings } from './components/AiSettings.tsx'
 import { store } from './lib/store.ts'
 import type { Workspace } from './lib/workspaces.ts'
-import { workspacePrompt, actionParts, joinParts, planNote, ACTIONS } from './lib/purpose.ts'
+import { workspacePrompt, actionParts, joinParts, planNote, ACTIONS, ASK_DECISION_INSTRUCTION, decisionContent } from './lib/purpose.ts'
 import type { Goal, AiAction } from './lib/purpose.ts'
 import { GoalDialog } from './components/GoalDialog.tsx'
 import { CaptureDialog } from './components/CaptureDialog.tsx'
+import { FloatingCapture } from './components/FloatingCapture.tsx'
 import type { CaptureDest, CapturedImage } from './components/CaptureDialog.tsx'
-import { TodayView } from './components/TodayView.tsx'
-import type { TodayItem } from './components/TodayView.tsx'
+import { TodayButton } from './components/TodayButton.tsx'
+import { GoalInline } from './components/GoalInline.tsx'
 import { appendCapture, searchNotes, INBOX } from './lib/capture.ts'
 import { readImageText } from './lib/ocr.ts'
 import { transcribe, startRecording } from './lib/voice.ts'
@@ -51,7 +52,15 @@ import {
   moveCommitments,
   dropCommitments,
   WORKSPACE_PROJECT,
+  reschedule,
+  confirmDue,
+  newCommitment,
+  formatDue,
 } from './lib/accountability.ts'
+import { syncReminders, setOpenWorkspace, onReminder } from './lib/reminders.ts'
+import { CalendarView } from './components/CalendarView.tsx'
+import type { CalItem } from './components/CalendarView.tsx'
+import { ReminderSetting } from './components/ReminderSetting.tsx'
 import type { Commitment } from './lib/accountability.ts'
 import { today } from './lib/accountability.ts'
 import { labelPlaceholders, countHidden, exportPath, exportFooter, identityLine, shareText } from './lib/exportDoc.ts'
@@ -76,7 +85,7 @@ import type { Turn } from './lib/model.ts'
 import { AccountPassphrase } from './components/AccountPassphrase.tsx'
 import { ScreenshotSetting } from './components/ScreenshotSetting.tsx'
 import { GlowIcon } from './components/GlowIcon.tsx'
-import { titleFromIdea, titleFromReply } from './lib/idea.ts'
+import { titleFromIdea, titleFromReply, splitGoal, noteFromReply, IDEA_START_INSTRUCTION } from './lib/idea.ts'
 
 const MODES: { id: Mode; label: string; hint: string }[] = [
   { id: 'general', label: 'Standard', hint: 'Sensible defaults for everyday drafting' },
@@ -149,7 +158,11 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
   // A brand-new workspace opens on the idea screen, before the passphrase. The
   // idea waits here until the workspace is protected, then becomes its goal
   // and its first note.
-  const firstIdea = useRef<string | null>(null)
+  // A new workspace's idea, talked through with the AI before any note exists.
+  // The conversation lives under the note's future path; the AI's first reply
+  // sets the goal and creates the note there.
+  const [starting, setStarting] = useState<{ idea: string; path: string } | null>(null)
+  const [pendingPath, setPendingPath] = useState<string | null>(null) // the thread a reviewed send belongs to
   // The open note right now (a reply can land after the user switched notes).
   const activeRef = useRef<string | null>(null)
   useEffect(() => {
@@ -197,10 +210,13 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
 
   // --- accountability memory (redacted commitments, encrypted at rest) ---
   const [commitments, setCommitments] = useState<Commitment[]>([])
+  const commitmentsRef = useRef(commitments) // for the reminder clock (reads the latest)
+  useEffect(() => {
+    commitmentsRef.current = commitments
+  }, [commitments])
 
   // --- purpose: this workspace's goal (encrypted in prefs; asked once) ---
   const [goal, setGoal] = useState<Goal | null>(null)
-  const [editingGoal, setEditingGoal] = useState(false)
   // The goal as the AI will see it for the request under review (redacted), or null.
   const [pendingGoal, setPendingGoal] = useState<string | null>(null)
   // Context for typed messages (like an IDE's current file + chat history), redacted.
@@ -425,6 +441,8 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
             id: c.id,
             text: engineInstance.rehydrateReply(c.text, placeholdersIn(c.text)),
             due: c.due,
+            time: c.time,
+            confirmed: c.confirmed,
             overdue: isOverdue(c),
             since: c.createdAt.slice(0, 10),
           }))
@@ -432,23 +450,106 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
     [commitments, activePath, masterKey, engineInstance],
   )
 
-  // Every open commitment in this workspace, for Today. Rehydrated for display only.
-  const todayItems = useMemo<TodayItem[]>(
+  // Today + calendar: every commitment with its status, rehydrated for display only.
+  const calItems = useMemo<CalItem[]>(
     () =>
-      masterKey
-        ? commitments
-            .filter((c) => c.status === 'open')
-            .sort((a, b) => (a.due || '9999').localeCompare(b.due || '9999'))
-            .map((c) => ({
-              id: c.id,
-              text: engineInstance.rehydrateReply(c.text, placeholdersIn(c.text)),
-              due: c.due,
-              overdue: isOverdue(c),
-              note: c.note,
-            }))
+      masterKey && centerView === 'today'
+        ? commitments.map((c) => ({
+            id: c.id,
+            text: engineInstance.rehydrateReply(c.text, placeholdersIn(c.text)),
+            due: c.due,
+            time: c.time,
+            confirmed: c.confirmed,
+            status: c.status,
+            overdue: isOverdue(c),
+            note: c.note,
+          }))
         : [],
-    [commitments, masterKey, engineInstance],
+    [commitments, masterKey, engineInstance, centerView],
   )
+
+  // Header date badge: missed (past due, still open) and due today. Counts only, no text.
+  // Re-counted every minute so a time that passes turns "due today" into "missed".
+  const [clock, setClock] = useState(0)
+  useEffect(() => {
+    const t = setInterval(() => setClock((n) => n + 1), 60_000)
+    return () => clearInterval(t)
+  }, [])
+  const dayCounts = useMemo(() => {
+    const t = today()
+    let missed = 0
+    let dueToday = 0
+    for (const c of commitments) {
+      if (c.status !== 'open' || !c.due) continue
+      if (isOverdue(c)) missed++
+      else if (c.due === t) dueToday++
+    }
+    return { missed, dueToday }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- clock forces a re-count
+  }, [commitments, clock])
+
+  // Reminders: keep this workspace's part of the schedule (ids + times only, no
+  // text) up to date, and lend the decrypted text while it is open and unlocked.
+  useEffect(() => {
+    if (!masterKey) return
+    syncReminders(workspace.id, workspace.name, commitments)
+  }, [commitments, masterKey, workspace.id, workspace.name])
+  useEffect(() => {
+    if (!masterKey) return
+    setOpenWorkspace(workspace.id, (id) => {
+      const c = commitmentsRef.current.find((x) => x.id === id)
+      return c ? { text: engineInstance.rehydrateReply(c.text, placeholdersIn(c.text)), due: c.due, time: c.time } : null
+    })
+    return () => setOpenWorkspace(null)
+  }, [masterKey, workspace.id, engineInstance])
+  useEffect(() => onReminder((title) => showFlash(`🔔 ${title}`)), [])
+
+  function rescheduleCommitment(id: string, due: string, time: string) {
+    try {
+      setCommitments((all) => reschedule(all, id, due, time))
+      // The goal's deadline is a commitment: moving it in the calendar moves the goal's date too.
+      if (goal && goal.commitmentId === id) setGoal({ ...goal, due })
+      showFlash(due ? `Due ${formatDue(due, time)}` : 'Date removed')
+    } catch (e) {
+      showFlash(e instanceof Error ? e.message : String(e))
+    }
+  }
+
+  // "Ask AI" in the calendar: the AI checks one decision against the goal and
+  // what else is due around then. Through the review gate like every send; the
+  // reply lands in the open note's conversation and you stay on Today.
+  async function askAboutCommitment(item: CalItem) {
+    const path = activePath ?? (item.note && paths.includes(item.note) ? item.note : (recent.find((p) => paths.includes(p)) ?? paths[0]))
+    if (!path) return showFlash('Start a note first, so the AI has a conversation to answer in')
+    if (path !== activePath) {
+      await flush()
+      setActivePath(path)
+      setContent(await store.read(path))
+      rememberRecent(path)
+    }
+    convoPanel.current?.expand()
+    const content = decisionContent(item, calItems)
+    review(joinParts({ instruction: ASK_DECISION_INSTRUCTION, content }), 'Ask AI · check this decision', path, ASK_DECISION_INSTRUCTION)
+  }
+
+  function confirmCommitment(id: string) {
+    setCommitments((all) => confirmDue(all, id))
+  }
+
+  // A commitment typed in the calendar: stored redacted, like every commitment.
+  async function addCommitment(text: string, due: string, time: string) {
+    const engine = getEngine()
+    engine.settings = settings
+    const red = engine.prepareForSend(text, { userTags: tags })
+    if (red.redacted == null) {
+      showFlash('That can’t be saved: it looks like it holds a secret Xcape won’t store.')
+      return
+    }
+    persistMap()
+    const project = activePath ? projectOf(activePath) : WORKSPACE_PROJECT
+    setCommitments((all) => [...all, newCommitment(red.redacted!, due, time, { project, note: activePath ?? '' })])
+    showFlash(due ? `Added for ${formatDue(due, time)}` : 'Added')
+  }
 
   function markCommitment(id: string, status: 'done' | 'dropped') {
     const now = new Date().toISOString()
@@ -599,19 +700,6 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
   const searchHits = query.trim() && searchIndex ? searchNotes(query, searchIndex) : null
 
   // --- Today (req #4) ---
-  async function newIdea() {
-    await flush()
-    setIdeaOpen(true) // centered overlay; the current note stays open behind it
-  }
-
-  function checkInFromToday() {
-    const path = activePath ?? recent.find((p) => paths.includes(p)) ?? paths[0]
-    if (!path) return showFlash('Create a note first')
-    setCenterView('write')
-    if (path !== activePath) void openNote(path)
-    runAction('checkin', '', path)
-  }
-
   // Open the new-file / new-folder / rename dialog prefilled appropriately.
   function startDialog(d: Dialog) {
     setDialog(d)
@@ -755,8 +843,17 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
   // Sending a chat message: redact the draft, show the preview gate. On approve,
   // the guarded reply becomes an assistant message (never auto-written to the doc).
   // `path` is passed when a note was just opened and state hasn't caught up yet.
-  function review(text = draft, label = '', path = activePath, instruction = '') {
-    if (!path || !text.trim()) return
+  function review(typedText = draft, typedLabel = '', path = activePath ?? starting?.path ?? null, typedInstruction = '') {
+    if (!path || !typedText.trim()) return
+    let text = typedText
+    const label = typedLabel
+    let instruction = typedInstruction
+    // The first message of a new workspace asks the AI for the goal and the note's title too.
+    if (starting && path === starting.path && !(messages[path]?.length) && !instruction) {
+      instruction = IDEA_START_INSTRUCTION
+      text = joinParts({ instruction, content: typedText.trim() })
+    }
+    setPendingPath(path)
     setPendingLabel(label)
     setPendingInstruction(instruction)
     const engine = getEngine()
@@ -768,7 +865,8 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
     const goalOut = g && !g.blocked ? g.redacted : null
     if (g && g.blocked) showFlash('Your goal couldn’t be redacted, so it won’t be sent this time')
     setPendingGoal(goalOut)
-    setPendingDraft(text)
+    // The chat shows what you typed; the start instruction travels with it (and is shown in the review).
+    setPendingDraft(instruction === IDEA_START_INSTRUCTION ? typedText.trim() : text)
 
     // A typed message (not a job button, which already carries the note) also
     // takes the open note — if its chip is on — and the recent conversation.
@@ -864,7 +962,6 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
     const first = !goal
     if (first) setIdeaOpen(false) // the goal's Plan note is the first note — don't ask for an idea too
     setGoal({ text: next.text, due: next.due, commitmentId })
-    setEditingGoal(false)
     if (first) void startPlan({ text: next.text, due: next.due })
   }
 
@@ -915,15 +1012,15 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
   }
 
   async function confirmSend() {
-    if (!preview || preview.blocked || preview.redacted == null || !activePath) return
-    const key = activePath
+    if (!preview || preview.blocked || preview.redacted == null || !pendingPath) return
+    const key = pendingPath
     const userText = pendingDraft
     const label = pendingLabel
     setBusy(true)
     // Close the gate immediately; the user message goes into the thread now and
     // the reply (or an error) lands when the model answers.
     setPreview(null)
-    if (!label) setDraft('') // a job button never consumed the typed draft
+    if (!label || (starting && key === starting.path)) setDraft('') // a job button never consumed the typed draft
     setPendingDraft('')
     setPendingLabel('')
     const base = Date.now()
@@ -957,6 +1054,7 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
         memo: { ...summary, ignored: parsed.rejected },
       }
       setMessages((m) => ({ ...m, [key]: [...(m[key] ?? []), asstMsg] }))
+      if (starting && key === starting.path) await finishStart(key, starting.idea, rehydrated)
       if (autoTitlePath.current === key) {
         autoTitlePath.current = null // one shot, whatever happens
         const t = titleFromReply(rehydrated)
@@ -971,15 +1069,48 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
     }
   }
 
-  // The idea typed before the passphrase: once the workspace is unlocked and
-  // has its goal, turn it into the first note (review gate opens as usual).
-  useEffect(() => {
-    if (!masterKey || !goal || !firstIdea.current) return
-    const idea = firstIdea.current
-    firstIdea.current = null
-    void startFromIdea(idea)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [masterKey, goal])
+  // A new workspace's idea: no note yet. The conversation starts in the AI pane
+  // (through the review gate, as always); the first reply makes the goal and the note.
+  function beginFromIdea(idea: string) {
+    const text = idea.trim()
+    if (!text) return
+    const stem = titleFromIdea(text) || 'Idea'
+    let path = `${stem}.md`
+    for (let n = 2; paths.includes(path); n++) path = `${stem} ${n}.md`
+    setIdeaOpen(false)
+    setStarting({ idea: text, path })
+    setCenterView('write')
+    convoPanel.current?.expand()
+    setDraft(text) // stays in the message box if the review is cancelled
+    review(text, '', path)
+  }
+
+  // The AI answered the first message: its "Goal:" line becomes the workspace
+  // goal (your idea if it gave none; you can edit it), its plan becomes the note,
+  // named after its heading.
+  async function finishStart(provisional: string, idea: string, reply: string) {
+    const { goal: aiGoal, rest } = splitGoal(reply)
+    setGoal({ text: aiGoal ?? idea, due: '' })
+    const { title, body } = noteFromReply(stripMd(baseName(provisional)), rest)
+    try {
+      const list = await store.list()
+      let path = `${title}.md`
+      for (let n = 2; list.includes(path); n++) path = `${title} ${n}.md`
+      await store.create(path, body)
+      if (path !== provisional) {
+        // The conversation (and anything it committed to) moves to the note's real name.
+        setMessages((m) => moveThreads(m, provisional, path, false))
+        setCommitments((c) => moveCommitments(c, provisional, path, false))
+      }
+      await refresh()
+      await openNote(path)
+      setCenterView('write')
+      setStarting(null)
+    } catch (e) {
+      showFlash(`Couldn't create the note: ${e instanceof Error ? e.message : String(e)}`)
+    }
+  }
+
 
   // Rename an idea note to the AI's title: file name + its H1 (only if the H1 is
   // still the provisional one, so nothing the user typed is overwritten).
@@ -1127,36 +1258,6 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
           <span className="truncate">{workspace.name}</span>
           <span className="text-faint">⇄</span>
         </button>
-        <button
-          onClick={() => setCenterView(centerView === 'today' ? 'write' : 'today')}
-          title="Today: your goal, what's due, where you left off"
-          className={`shrink-0 rounded-md border px-2 py-1 text-xs transition ${
-            centerView === 'today' ? 'border-brand-edge bg-brand-dim text-brand' : 'border-edge text-white hover:border-edge-strong'
-          }`}
-        >
-          Today
-        </button>
-        <button
-          onClick={() => void openCapture()}
-          title="Capture a thought or a screenshot — Xcape files it in the right note"
-          aria-label="Capture"
-          className="flex shrink-0 items-center gap-1.5 rounded-md border border-edge px-2 py-1 text-xs text-white transition hover:border-brand-edge"
-        >
-          <GlowIcon name="camera" size={15} />
-          Capture
-        </button>
-        {goal && (
-          <button
-            onClick={() => setEditingGoal(true)}
-            title="This workspace's goal: the AI keeps every answer on it. Click to edit."
-            className="hidden min-w-0 max-w-[28rem] items-center gap-1.5 truncate rounded-full border border-brand-edge bg-brand-dim/50 px-2.5 py-1 text-xs text-suit transition hover:bg-brand-dim md:flex"
-          >
-            <span className="shrink-0 text-brand">Goal</span>
-            <span className="truncate">{goal.text}</span>
-            {goal.due && <span className="shrink-0 text-faint">· {goal.due}</span>}
-          </button>
-        )}
-
         <div className="ml-auto flex shrink-0 items-center gap-1 rounded-lg border border-edge bg-panel p-1">
           {MODES.map((m) => {
             const active = settings.mode === m.id
@@ -1234,9 +1335,18 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
         {/* editor */}
         <Panel minSize={30} className="min-w-0">
           <section className="flex h-full min-h-0 flex-col">
-            <div className="flex shrink-0 items-center justify-between border-b border-edge px-4 py-2">
-              <span className="truncate text-sm font-medium text-suit">{title ?? 'No note'}</span>
-              <div className="flex items-center gap-2">
+            <div className="flex shrink-0 items-center justify-between gap-3 border-b border-edge px-3 py-1.5">
+              <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                <TodayButton
+                  today={today()}
+                  missed={dayCounts.missed}
+                  dueToday={dayCounts.dueToday}
+                  active={centerView === 'today'}
+                  onClick={() => setCenterView(centerView === 'today' ? 'write' : 'today')}
+                />
+                {goal && <GoalInline text={goal.text} due={goal.due} onSave={(text) => saveGoal({ text, due: goal.due })} />}
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
                 <div className="flex items-center gap-0.5 rounded-md border border-edge p-0.5 text-xs">
                   {(['write', 'markdown'] as const).map((v) => (
                     <button
@@ -1291,26 +1401,33 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
                 ))}
               </div>
             )}
-            <div className="min-h-0 flex-1 overflow-hidden bg-panel">
+            <div className="relative min-h-0 flex-1 overflow-hidden bg-panel">
+              <FloatingCapture onCapture={() => void openCapture()} />
               {centerView === 'today' ? (
-                <TodayView
-                  workspaceName={workspace.name}
-                  goal={goal?.text ?? null}
-                  goalDue={goal?.due ?? ''}
-                  today={today()}
-                  items={todayItems}
-                  recent={recent.filter((p) => paths.includes(p)).slice(0, 5)}
-                  onOpenNote={(p) => void selectNote(p)}
-                  onMark={markCommitment}
-                  onCapture={() => void openCapture()}
-                  onCheckIn={checkInFromToday}
-                  onNewIdea={() => void newIdea()}
+                <CalendarView
                   // Recovery reminder for users; never shown while building (dev builds).
                   onSetPassphrase={import.meta.env.PROD && !accountHasPassphrase() ? () => setShowPrivacy(true) : undefined}
+                  today={today()}
+                  items={calItems}
+                  onReschedule={rescheduleCommitment}
+                  onConfirm={confirmCommitment}
+                  onMark={markCommitment}
+                  onAdd={addCommitment}
+                  onOpenNote={(p) => void selectNote(p)}
+                  onAsk={(c) => void askAboutCommitment(c)}
+                  goalDue={goal?.due ?? ''}
+                  onSetDeadline={
+                    goal
+                      ? (due) => {
+                          saveGoal({ text: goal.text, due })
+                          showFlash(due ? `Goal deadline: ${formatDue(due)}` : 'Goal deadline removed')
+                        }
+                      : undefined
+                  }
                 />
               ) : !activePath ? (
                 <div className="flex h-full items-center justify-center p-6 text-center text-sm text-faint">
-                  Type your idea in the AI pane to start a note around it.
+                  {starting ? 'Your note opens here once the AI has answered.' : 'Type your idea in the AI pane to start a note around it.'}
                 </div>
               ) : centerView === 'write' ? (
                 <RichEditor value={content} onChange={onEdit} onSelectionChange={setSelection} />
@@ -1335,7 +1452,7 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
           className="min-w-0"
         >
           <ConversationPane
-            messages={activePath ? (messages[activePath] ?? []) : []}
+            messages={messages[activePath ?? starting?.path ?? ''] ?? []}
             draft={draft}
             onDraft={setDraft}
             onSend={() => review()}
@@ -1344,7 +1461,7 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
             hasSelection={!!selection}
             onInsert={insertIntoNote}
             busy={busy}
-            disabled={!activePath}
+            disabled={!activePath && !starting}
             onNewNote={() => setIdeaOpen(true)}
             readImage={readImageText}
             transcribe={transcribe}
@@ -1357,6 +1474,8 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
             onProvider={pickProvider}
             online={!adapter.offline}
             checkIn={checkIn}
+            onConfirm={confirmCommitment}
+            onReschedule={rescheduleCommitment}
             onMark={markCommitment}
             onNotYet={notYet}
           />
@@ -1388,12 +1507,9 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
       {ideaOpen && masterKey && vaultGate === 'none' && !preview && (
         <IdeaOverlay
           onStart={(idea) => {
-            if (!goal) {
-              // Brand-new workspace: the idea is its goal too — no second question.
-              firstIdea.current = idea
-              setGoal({ text: idea, due: '' }) // the effect below starts the note once the goal is in place
-              setIdeaOpen(false)
-            } else void startFromIdea(idea)
+            // Brand-new workspace: talk it through with the AI first; the goal and note follow.
+            if (!goal) beginFromIdea(idea)
+            else void startFromIdea(idea)
           }}
           onBlank={() => {
             setIdeaOpen(false)
@@ -1484,6 +1600,7 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
             </div>
             <AccountPassphrase />
             <ScreenshotSetting />
+            <ReminderSetting />
             <AiSettings config={aiConfig} onChange={setAiConfig} />
             <SettingsPanel settings={settings} onChange={setSettings} />
             <TagManager tags={tags} onChange={setTags} pendingValue="" onConsumePending={() => {}} />
@@ -1545,12 +1662,11 @@ export default function App({ workspace, onClose }: { workspace: Workspace; onCl
       )}
 
       {/* the first question in every workspace, then editable from the header */}
-      {masterKey && vaultGate === 'none' && ((!goal && !ideaOpen) || editingGoal) && (
+      {masterKey && vaultGate === 'none' && !goal && !ideaOpen && !starting && (
         <GoalDialog
           workspaceName={workspace.name}
-          initial={editingGoal ? goal : null}
+          initial={null}
           onSave={saveGoal}
-          onCancel={editingGoal ? () => setEditingGoal(false) : undefined}
         />
       )}
 

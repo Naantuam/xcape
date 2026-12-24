@@ -109,9 +109,15 @@ function Row({
     <div
       style={pad}
       onContextMenu={(e) => onMenu(e, node.path!, false)}
-      className={`flex items-center rounded pr-1 ${isActive ? 'bg-brand-dim text-brand' : 'text-moon hover:bg-raised'}`}
+      className={`flex items-center rounded pr-1 ${
+        isActive ? 'bg-brand-dim font-medium text-brand shadow-[inset_0.1875rem_0_0_var(--color-brand)]' : 'text-moon hover:bg-raised'
+      }`}
     >
-      <button onClick={() => onSelectFile(node.path!)} className="flex-1 truncate py-1 text-left text-sm">
+      <button
+        onClick={() => onSelectFile(node.path!)}
+        aria-current={isActive ? 'page' : undefined}
+        className="flex-1 truncate py-1 text-left text-sm"
+      >
         {noExt(node.name)}
       </button>
     </div>

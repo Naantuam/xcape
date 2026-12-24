@@ -10,6 +10,7 @@ import {
   forgetWorkspace,
   reachable,
 } from '../lib/workspaces.ts'
+import { forgetReminders } from '../lib/reminders.ts'
 import type { Workspace } from '../lib/workspaces.ts'
 
 /** Shown when no workspace is open: recent workspaces, new, open folder. */
@@ -17,11 +18,14 @@ export function StartScreen({
   onOpen,
   notice,
   back,
+  onIntro,
 }: {
   onOpen: (ws: Workspace) => void
   notice?: string
   /** The workspace just left: a Back button (and Esc) returns to it. */
   back?: Workspace | null
+  /** Replay the Dream Slides (the first-run introduction). */
+  onIntro?: () => void
 }) {
   const [recent, setRecent] = useState(listWorkspaces)
   const [error, setError] = useState(notice ?? '')
@@ -65,6 +69,7 @@ export function StartScreen({
 
   function forget(id: string) {
     forgetWorkspace(id)
+    forgetReminders(id)
     setRecent(listWorkspaces())
   }
 
@@ -87,6 +92,11 @@ export function StartScreen({
           <Helmet size={84} className="drop-shadow-[0_6px_24px_rgba(91,140,240,0.25)]" />
           <h1 className="mt-3 text-4xl font-semibold tracking-tight text-suit">Xcape</h1>
           <p className="mt-2 text-sm text-faint">Plan toward a goal with AI. Your real names and details never leave this computer.</p>
+          {onIntro && (
+            <button onClick={onIntro} className="mt-2 text-xs text-brand underline-offset-2 hover:underline">
+              What is Xcape? Play the Dream Slides
+            </button>
+          )}
         </div>
 
         <div className="mt-8 grid gap-3 sm:grid-cols-2">

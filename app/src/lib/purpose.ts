@@ -121,3 +121,27 @@ export function planNote(goal: Goal): string {
     '',
   ].join('\n')
 }
+
+/** "Ask AI" on a calendar commitment: check one decision, never change it. */
+export const ASK_DECISION_INSTRUCTION =
+  'I made this decision in my calendar. Check it against the workspace goal and my other commitments: does it move the goal forward, is the date and time realistic given what else is due around then, what does it depend on, and what should I prepare beforehand? Answer in at most 5 short bullet points. If you would pick a different date, say which and why, but leave the decision to me.'
+
+type DecisionItem = { text: string; due: string; time?: string }
+
+/**
+ * The decision and what else is due within `days` days of it (open items
+ * only, the decision itself left out). Dates as YYYY-MM-DD, times as HH:MM.
+ */
+export function decisionContent(item: DecisionItem & { id: string }, others: (DecisionItem & { id: string; status: string })[], days = 3): string {
+  const when = (c: DecisionItem) => (c.due ? `${c.due}${c.time ? ` ${c.time}` : ''}` : 'no date yet')
+  const lines = [`Decision: ${item.text} (due ${when(item)})`]
+  if (item.due) {
+    const at = Date.parse(item.due)
+    const near = others
+      .filter((c) => c.id !== item.id && c.status === 'open' && c.due && Math.abs(Date.parse(c.due) - at) <= days * 86_400_000)
+      .sort((a, b) => when(a).localeCompare(when(b)))
+    lines.push(near.length ? `Also due within ${days} days:` : `Nothing else is due within ${days} days.`)
+    for (const c of near) lines.push(`- ${c.text} (due ${when(c)})`)
+  }
+  return lines.join('\n')
+}

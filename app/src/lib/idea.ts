@@ -42,3 +42,34 @@ export function titleFromReply(reply: string): string | null {
   const t = words.slice(0, 8).join(' ').replace(/^\.+/, '').replace(/[.\s]+$/, '')
   return t || null
 }
+
+/**
+ * Sent with the idea that starts a new workspace: the AI names the goal and
+ * the note in its first reply, so neither has to be asked for separately.
+ */
+export const IDEA_START_INSTRUCTION =
+  'This is the idea a new workspace starts from. Begin your reply with one line "Goal: " and the goal in one short sentence (what done looks like, no deadline unless I gave one). Then a "# " heading of at most 6 words that names the plan. Then a first step-by-step plan toward the goal, with the questions I need to answer to fill it in. The idea:'
+
+/**
+ * Split the AI's "Goal: …" line off its reply. The goal is null if there is no
+ * such line, or it is empty, too long, or still holds a placeholder or a link.
+ */
+export function splitGoal(reply: string): { goal: string | null; rest: string } {
+  const m = reply.match(/^[ \t]*(?:[*_]{1,2})?goal(?:[*_]{1,2})?\s*:(?:[*_]{1,2})?[ \t]*(.+?)[ \t]*$/im)
+  if (!m || m.index === undefined) return { goal: null, rest: reply }
+  const rest = (reply.slice(0, m.index) + reply.slice(m.index + m[0].length)).replace(/^\s*\n/, '').trim()
+  const goal = m[1].replace(/[*_`]/g, '').trim()
+  if (!goal || goal.length > 300 || /\{\{|https?:|www\./i.test(goal)) return { goal: null, rest }
+  return { goal, rest }
+}
+
+/**
+ * The first note from the AI's first reply: its title (the reply's heading,
+ * else the provisional one) and a body with that title as the H1 and the
+ * reply's plan below it.
+ */
+export function noteFromReply(provisional: string, rest: string): { title: string; body: string } {
+  const title = titleFromReply(rest) ?? provisional
+  const plan = rest.replace(/^\s*#{1,2}\s+.+\n?/, '').trim()
+  return { title, body: `# ${title}\n\n${plan}\n` }
+}

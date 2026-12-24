@@ -309,9 +309,84 @@ fn allow_workspace_data(app: tauri::AppHandle, path: String) -> Result<(), Strin
   allow_xcape_dir(&app, &p)
 }
 
+// --- Reminders (req #15, 2026-12-23) ---
+// The webview decides WHEN (it holds the decrypted commitments); the OS shows the
+// notification on this computer. Nothing is sent anywhere. So reminders keep
+// coming while the window is closed, closing hides Xcape to the tray; Quit is
+// in the tray menu. Single-instance: starting Xcape again brings the running
+// window back (on desktops where the tray icon is hidden).
+
+/// Show a system notification. Text is capped; the OS displays it locally.
+#[tauri::command]
+fn notify(app: tauri::AppHandle, title: String, body: String) -> Result<(), String> {
+  use tauri_plugin_notification::NotificationExt;
+  let title: String = title.chars().take(120).collect();
+  let body: String = body.chars().take(400).collect();
+  app.notification().builder().title(title).body(body).show().map_err(|e| e.to_string())
+}
+
+struct TrayState(bool);
+
+fn show_main(app: &tauri::AppHandle) {
+  if let Some(main) = app.get_webview_window("main") {
+    let _ = main.unminimize();
+    let _ = main.show();
+    let _ = main.set_focus();
+  }
+}
+
+/// The first time the window is closed, explain where Xcape went.
+fn tray_notice_once(app: &tauri::AppHandle) {
+  use tauri_plugin_notification::NotificationExt;
+  let Ok(dir) = app.path().app_config_dir() else { return };
+  let marker = dir.join("tray-notice-shown");
+  if marker.exists() {
+    return;
+  }
+  let _ = std::fs::create_dir_all(&dir);
+  let _ = std::fs::write(&marker, b"1\n");
+  let _ = app
+    .notification()
+    .builder()
+    .title("Xcape is still running")
+    .body("It stays in the tray so your reminders can reach you. To quit, choose Quit Xcape from the tray icon.")
+    .show();
+}
+
+fn build_tray(app: &tauri::App) -> tauri::Result<()> {
+  use tauri::menu::{Menu, MenuItem};
+  use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+  let open = MenuItem::with_id(app, "open", "Open Xcape", true, None::<&str>)?;
+  let quit = MenuItem::with_id(app, "quit", "Quit Xcape", true, None::<&str>)?;
+  let menu = Menu::with_items(app, &[&open, &quit])?;
+  let mut tray = TrayIconBuilder::with_id("xcape")
+    .tooltip("Xcape: reminders stay on while it runs")
+    .menu(&menu)
+    .show_menu_on_left_click(false)
+    .on_menu_event(|app, e| match e.id.as_ref() {
+      "open" => show_main(app),
+      "quit" => app.exit(0),
+      _ => {}
+    })
+    .on_tray_icon_event(|tray, e| {
+      if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
+        show_main(tray.app_handle());
+      }
+    });
+  if let Some(icon) = app.default_window_icon() {
+    tray = tray.icon(icon.clone());
+  }
+  tray.build(app)?;
+  Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
   tauri::Builder::default()
+    // Must be first: a second launch just brings the running window back.
+    .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)))
+    // Reminders: system notifications, shown locally (only via the notify command).
+    .plugin(tauri_plugin_notification::init())
     // Local filesystem access for notes. The static scope (capabilities/default.json)
     // only covers the original $APPLOCALDATA/xcape-vault; every other workspace
     // folder is added at runtime, and ONLY when the user picks it in the native
@@ -342,6 +417,9 @@ pub fn run() {
           }
         });
       }
+      // Without a tray, closing must really quit (or Xcape would vanish).
+      let has_tray = build_tray(app).is_ok();
+      app.manage(TrayState(has_tray));
       if cfg!(debug_assertions) {
         app.handle().plugin(
           tauri_plugin_log::Builder::default()
@@ -350,6 +428,17 @@ pub fn run() {
         )?;
       }
       Ok(())
+    })
+    // Closing the main window hides it to the tray, so reminders keep coming.
+    .on_window_event(|window, event| {
+      if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+        let app = window.app_handle();
+        if window.label() == "main" && app.state::<TrayState>().0 {
+          api.prevent_close();
+          let _ = window.hide();
+          tray_notice_once(app);
+        }
+      }
     })
     // register the command so the frontend's invoke("close_splashscreen") resolves
     .invoke_handler(tauri::generate_handler![
@@ -361,7 +450,8 @@ pub fn run() {
       disallow_screenshots,
       list_capture_windows,
       capture_screen,
-      capture_window
+      capture_window,
+      notify
     ])
     .run(tauri::generate_context!())
     .expect("error while building tauri application");

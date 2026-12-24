@@ -15,9 +15,24 @@ const dropBundledOrtWasm = (): Plugin => ({
   },
 })
 
+// Dev only: onnxruntime imports its runtime with import(url) at run time, and
+// Vite's dev server adds `?import` to that request, then refuses it because the
+// file lives in public/ ("should not be imported from source code"). Serve the
+// voice runtime as the plain static file it is. The built app is unaffected.
+const serveVoiceRuntime = (): Plugin => ({
+  name: 'xcape-serve-voice-runtime',
+  apply: 'serve',
+  configureServer(server) {
+    server.middlewares.use((req, _res, next) => {
+      if (req.url?.startsWith('/voice/ort/') && /[?&]import\b/.test(req.url)) req.url = req.url.split('?')[0]
+      next()
+    })
+  },
+})
+
 // https://vite.dev/config/
 export default defineConfig({
-  plugins: [react(), tailwindcss(), dropBundledOrtWasm()],
+  plugins: [react(), tailwindcss(), dropBundledOrtWasm(), serveVoiceRuntime()],
   resolve: {
     alias: {
       // The redaction engine is imported straight from source — same crypto

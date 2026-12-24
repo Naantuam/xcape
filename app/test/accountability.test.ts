@@ -131,13 +131,56 @@ test('finding 2: text after the block → block still parsed, sign-off kept, no 
   assert.doesNotMatch(r.body, /xcape-commitments|"new"/)
 })
 
-test('finding 3: two blocks → last one wins, text between kept, both hidden, flagged', () => {
+test('finding 3: two blocks → both count (deduped), text between kept, both hidden', () => {
   const reply =
-    'A\n```xcape-commitments\n{"new":[{"text":"First","due":""}]}\n```\nB\n```xcape-commitments\n{"new":[{"text":"Second","due":""}]}\n```'
-  const r = parseReply(reply, new Set(), new Set())
-  assert.deepEqual(r.added, [{ text: 'Second', due: '' }])
+    'A\n```xcape-commitments\n{"new":[{"text":"First","due":""}],"done":["c1"]}\n```\nB\n```xcape-commitments\n{"new":[{"text":"Second","due":""},{"text":"first","due":"2027-01-04"}]}\n```'
+  const r = parseReply(reply, new Set(), new Set(['c1']))
+  assert.deepEqual(r.added, [
+    { text: 'first', due: '2027-01-04' },
+    { text: 'Second', due: '' },
+  ])
+  assert.deepEqual(r.done, ['c1'])
   assert.equal(r.body, 'A\n\nB')
+  assert.equal(r.rejected, false)
+})
+
+test('commitments survive the ways models actually mangle the block', () => {
+  const J = '{"new":[{"text":"Write the deck","due":""}]}'
+  const cases = {
+    'unclosed (reply cut off)': 'Plan.\n\n```xcape-commitments\n' + J,
+    'JSON on the fence line': 'Plan.\n```xcape-commitments ' + J + '```',
+    'tilde fence': 'Plan.\n~~~xcape-commitments\n' + J + '\n~~~',
+    'upper case tag': 'Plan.\n```XCAPE-COMMITMENTS\n' + J + '\n```',
+    'trailing comma': 'Plan.\n```xcape-commitments\n{"new":[{"text":"Write the deck","due":""},],}\n```',
+    'CRLF line endings': 'Plan.\r\n```xcape-commitments\r\n' + J + '\r\n```',
+  }
+  for (const [name, reply] of Object.entries(cases)) {
+    const r = parseReply(reply, new Set(), new Set())
+    assert.deepEqual(r.added, [{ text: 'Write the deck', due: '' }], name)
+    assert.equal(r.body, 'Plan.', name)
+    assert.equal(r.rejected, false, name)
+  }
+})
+
+test('a block cut off mid-JSON is hidden and flagged, never shown raw', () => {
+  const r = parseReply('Plan.\n\n```xcape-commitments\n{"new":[{"text":"Write the de', new Set(), new Set())
+  assert.equal(r.body, 'Plan.')
+  assert.deepEqual(r.added, [])
   assert.equal(r.rejected, true)
+})
+
+test('a broken block does not cancel a good one', () => {
+  const reply = '```xcape-commitments\nnot json\n```\nok\n```xcape-commitments\n{"new":[{"text":"Call the bank","due":""}]}\n```'
+  const r = parseReply(reply, new Set(), new Set())
+  assert.deepEqual(r.added, [{ text: 'Call the bank', due: '' }])
+  assert.equal(r.rejected, true)
+})
+
+test('a plain json fence is user content, not memory', () => {
+  const reply = 'Schema:\n```json\n{"new":[{"text":"x","due":""}]}\n```'
+  const r = parseReply(reply, new Set(), new Set())
+  assert.deepEqual(r.added, [])
+  assert.equal(r.body, reply)
 })
 
 test('finding 4: impossible dates are rejected (shape alone is not enough)', () => {

@@ -1,9 +1,10 @@
-import { useEffect, useId, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import type mermaidNs from 'mermaid'
 
 // Mermaid is large (~1 MB of chunks). Load it dynamically, only when a diagram
 // actually appears, so it stays out of the initial bundle / startup path.
 let mermaid: typeof mermaidNs | null = null
+let seq = 0
 async function getMermaid(): Promise<typeof mermaidNs> {
   if (!mermaid) {
     const m = await import('mermaid')
@@ -92,13 +93,16 @@ const LIGHT = `%%{init: ${JSON.stringify({ theme: 'base', themeVariables: LIGHT_
 export function MermaidBlock({ code, light = false }: { code: string; light?: boolean }) {
   const [svg, setSvg] = useState('')
   const [err, setErr] = useState('')
-  // Stable, deterministic render id (no Math.random in render).
-  const id = useRef(`mmd-${useId().replace(/[^a-zA-Z0-9]/g, '')}`)
+  const [big, setBig] = useState(false)
+  // Unique render id. Not useId(): the note editor draws diagrams in its own React
+  // root, whose ids repeat the app's, and Mermaid removes any element that already
+  // has the id it renders with — so a note diagram could wipe a chat diagram.
+  const [id] = useState(() => `mmd-${++seq}`)
 
   useEffect(() => {
     let cancelled = false
     getMermaid()
-      .then((m) => m.render(id.current, light ? LIGHT + code : code))
+      .then((m) => m.render(id, light ? LIGHT + code : code))
       .then(({ svg }) => {
         if (!cancelled) {
           setSvg(svg)
@@ -111,7 +115,7 @@ export function MermaidBlock({ code, light = false }: { code: string; light?: bo
     return () => {
       cancelled = true
     }
-  }, [code, light])
+  }, [code, light, id])
 
   if (err) {
     return (
@@ -121,10 +125,48 @@ export function MermaidBlock({ code, light = false }: { code: string; light?: bo
     )
   }
   return (
-    <div
-      data-mermaid={svg ? 'done' : 'pending'}
-      className="my-3 flex justify-center overflow-x-auto rounded-md border border-edge bg-void p-3"
-      dangerouslySetInnerHTML={{ __html: svg }}
-    />
+    <div className="group relative">
+      <div
+        data-mermaid={svg ? 'done' : 'pending'}
+        className="my-3 flex justify-center overflow-x-auto rounded-md border border-edge bg-void p-3"
+        dangerouslySetInnerHTML={{ __html: svg }}
+      />
+      {svg && !light && (
+        <button
+          onClick={() => setBig(true)}
+          className="absolute right-2 top-2 rounded-md border border-edge bg-raised/90 px-2 py-0.5 text-xs text-suit opacity-0 transition group-hover:opacity-100 focus-visible:opacity-100 hover:border-brand-edge hover:text-brand"
+        >
+          ⤢ Full size
+        </button>
+      )}
+      {big && <FullSize svg={svg} onClose={() => setBig(false)} />}
+    </div>
+  )
+}
+
+// A diagram at its natural size over the whole window, scrollable both ways.
+function FullSize({ svg, onClose }: { svg: string; onClose: () => void }) {
+  // Mermaid caps each diagram with an inline max-width: that is its natural width.
+  const natural = /max-width:\s*([\d.]+)px/.exec(svg)?.[1]
+  useEffect(() => {
+    const key = (e: KeyboardEvent) => e.key === 'Escape' && onClose()
+    window.addEventListener('keydown', key)
+    return () => window.removeEventListener('keydown', key)
+  }, [onClose])
+  return (
+    <div role="dialog" aria-modal="true" aria-label="Diagram, full size" className="fixed inset-0 z-50 flex flex-col bg-void/95 backdrop-blur-sm">
+      <div className="flex items-center justify-end px-4 py-3">
+        <button autoFocus onClick={onClose} className="rounded-md border border-edge px-3 py-1 text-sm text-suit hover:border-brand-edge hover:text-brand">
+          Close · Esc
+        </button>
+      </div>
+      <div className="flex-1 overflow-auto p-6" onClick={(e) => e.target === e.currentTarget && onClose()}>
+        <div
+          className="mx-auto [&_svg]:h-auto [&_svg]:w-full [&_svg]:max-w-none!"
+          style={{ width: natural ? `${Number(natural) / 16}rem` : '100%' }}
+          dangerouslySetInnerHTML={{ __html: svg }}
+        />
+      </div>
+    </div>
   )
 }

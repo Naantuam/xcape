@@ -6,6 +6,8 @@ import { ModelPicker } from './ModelPicker.tsx'
 import { Helmet, SpaceBackdrop } from '../SpaceArt.tsx'
 import type { ProviderOption } from './ModelPicker.tsx'
 import { ACTIONS } from '../../lib/purpose.ts'
+import { DueLine } from '../DuePicker.tsx'
+import { today } from '../../lib/accountability.ts'
 import type { AiAction } from '../../lib/purpose.ts'
 
 export type ChatMessage = {
@@ -19,7 +21,7 @@ export type ChatMessage = {
   memo?: { added: number; done: number; dropped: number; ignored: boolean }
 }
 
-export type CheckInItem = { id: string; text: string; due: string; overdue: boolean; since: string }
+export type CheckInItem = { id: string; text: string; due: string; time?: string; confirmed?: boolean; overdue: boolean; since: string }
 
 function Memo({ memo }: { memo: NonNullable<ChatMessage['memo']> }) {
   const parts = [
@@ -36,10 +38,14 @@ function CheckIn({
   items,
   onMark,
   onNotYet,
+  onConfirm,
+  onReschedule,
 }: {
   items: CheckInItem[]
   onMark: (id: string, status: 'done' | 'dropped') => void
   onNotYet: (item: CheckInItem) => void
+  onConfirm: (id: string) => void
+  onReschedule: (id: string, due: string, time: string) => void
 }) {
   const overdue = items.filter((i) => i.overdue).length
   return (
@@ -53,8 +59,17 @@ function CheckIn({
           <li key={c.id} className="text-sm text-suit">
             <div>
               {c.overdue ? 'You said you would' : 'You committed to'}: <span className="font-medium">{c.text}</span>
-              <span className={`ml-1 text-xs ${c.overdue ? 'text-danger' : 'text-faint'}`}>
-                {c.due ? `— due ${c.due}${c.overdue ? ' (overdue)' : ''}` : '— no date'} · since {c.since}
+              <span className="ml-1 text-xs text-faint">
+                <DueLine
+                  due={c.due}
+                  time={c.time}
+                  confirmed={c.confirmed}
+                  overdue={c.overdue}
+                  today={today()}
+                  onConfirm={() => onConfirm(c.id)}
+                  onReschedule={(d, t) => onReschedule(c.id, d, t)}
+                />{' '}
+                · since {c.since}
               </span>
             </div>
             <div className="mt-1 flex gap-1">
@@ -113,6 +128,8 @@ export function ConversationPane({
   online,
   checkIn = [],
   onMark,
+  onConfirm,
+  onReschedule,
   onNotYet,
   onNewNote,
   onStartIdea,
@@ -141,6 +158,8 @@ export function ConversationPane({
   online: boolean
   checkIn?: CheckInItem[]
   onMark: (id: string, status: 'done' | 'dropped') => void
+  onConfirm: (id: string) => void
+  onReschedule: (id: string, due: string, time: string) => void
   onNotYet: (item: CheckInItem) => void
   /** Shown in the empty state when no note is open: starts a new note. */
   onNewNote?: () => void
@@ -234,7 +253,7 @@ export function ConversationPane({
       {/* One continuous space background behind the thread AND the composer. */}
       <SpaceBackdrop />
       <div className="xc-noscroll absolute inset-0 space-y-3 overflow-y-auto px-4 pt-4" style={{ paddingBottom: composerH + 8 }}>
-        {!disabled && checkIn.length > 0 && <CheckIn items={checkIn} onMark={onMark} onNotYet={onNotYet} />}
+        {!disabled && checkIn.length > 0 && <CheckIn items={checkIn} onMark={onMark} onNotYet={onNotYet} onConfirm={onConfirm} onReschedule={onReschedule} />}
         {disabled || messages.length === 0 ? (
           <div className="relative flex min-h-full flex-col items-center px-6 text-center">
             {/* my-auto centres when there's room; when there isn't, the top stays reachable (justify-center would cut it off). */}

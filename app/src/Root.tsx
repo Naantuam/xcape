@@ -5,6 +5,9 @@ import { StartScreen } from './components/StartScreen.tsx'
 import { reachable, adoptLegacyVault, lastWorkspace, activateWorkspace, clearLastWorkspace } from './lib/workspaces.ts'
 import type { Workspace } from './lib/workspaces.ts'
 import { isTauri } from './lib/store.ts'
+import { startReminders } from './lib/reminders.ts'
+import { Intro } from './components/Intro.tsx'
+import { introSeen, markIntroSeen } from './lib/intro.ts'
 
 /**
  * Chooses between the start screen and an open workspace. The App is keyed by
@@ -17,6 +20,8 @@ export default function Root() {
   const [notice, setNotice] = useState('')
   // The workspace just left with "Switch workspace": the start screen offers a way back to it.
   const [previous, setPrevious] = useState<Workspace | null>(null)
+  // First run: the Dream Slides come before the start screen (once; replayable).
+  const [intro, setIntro] = useState(() => !introSeen())
 
   // Dismiss the native Tauri splash once mounted (no-op in the web dev build).
   useEffect(() => {
@@ -24,6 +29,9 @@ export default function Root() {
     const t = setTimeout(() => invoke('close_splashscreen').catch(() => {}), 400)
     return () => clearTimeout(t)
   }, [])
+
+  // Reminders run for the whole app, whichever workspace is open (or none).
+  useEffect(() => startReminders(), [])
 
   // Reopen the last workspace, like an editor reopening its last folder.
   useEffect(() => {
@@ -43,9 +51,20 @@ export default function Root() {
   }, [ws])
 
   if (!ready) return null
+  if (!ws && intro) {
+    return (
+      <Intro
+        onDone={() => {
+          markIntroSeen()
+          setIntro(false)
+        }}
+      />
+    )
+  }
   if (!ws) {
     return (
       <StartScreen
+        onIntro={() => setIntro(true)}
         notice={notice}
         back={previous}
         onOpen={(w) => {
